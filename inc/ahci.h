@@ -30,7 +30,13 @@
 #define ATA_CMD_READ_DMA_EXT     0x25
 #define ATA_CMD_WRITE_DMA_EXT    0x35
 #define ATA_CMD_IDENTIFY         0xEC
+#define ATA_CMD_IDENTIFY_PACKET  0xA1
+#define ATA_CMD_PACKET           0xA0
 #define ATA_CMD_FLUSH_CACHE_EXT  0xEA
+
+#define ATAPI_CMD_READ12         0xA8
+#define ATAPI_CMD_READ10         0x28
+#define ATAPI_CMD_READ_CAPACITY  0x25
 
 #define FIS_TYPE_REG_H2D         0x27
 
@@ -123,6 +129,7 @@ typedef struct {
 typedef struct {
     hba_port_t        *port;
     int                port_num;
+    bool               is_atapi;
     hba_cmd_header_t  *cmd_header;
     hba_cmd_tbl_t     *cmd_table;
     void              *bounce_buf;

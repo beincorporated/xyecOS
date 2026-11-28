@@ -51,7 +51,7 @@ static void ahci_port_start(hba_port_t *port) {
     port->cmd |= HBA_PxCMD_ST;
 }
 
-static int ahci_identify(ahci_device_t *adev, uint64_t *out_sectors) {
+static int ahci_identify_ata(ahci_device_t *adev, uint64_t *out_sectors) {
     hba_cmd_header_t *hdr = &adev->cmd_header[0];
     hdr->flags = (sizeof(fis_reg_h2d_t) / sizeof(uint32_t));
     hdr->prdtl = 1;
@@ -101,7 +101,137 @@ static int ahci_identify(ahci_device_t *adev, uint64_t *out_sectors) {
     return 0;
 }
 
-static int ahci_transfer(ahci_device_t *adev, bool write, uint64_t lba, uint32_t count, void *buf) {
+static int atapi_read_capacity(ahci_device_t *adev, uint32_t *out_lba, uint32_t *out_block_size) {
+    hba_cmd_header_t *hdr = &adev->cmd_header[0];
+    hdr->flags = (sizeof(fis_reg_h2d_t) / sizeof(uint32_t)) | (1 << 5); // A = 1 (ATAPI)
+    hdr->prdtl = 1;
+    hdr->prdbc = 0;
+
+    adev->cmd_table->prdt_entry[0].dba = (uint32_t)(uintptr_t)adev->bounce_buf;
+    adev->cmd_table->prdt_entry[0].dbau = 0;
+    adev->cmd_table->prdt_entry[0].reserved = 0;
+    adev->cmd_table->prdt_entry[0].dbc = (8 - 1) | (1U << 31);
+
+    fis_reg_h2d_t *fis = (fis_reg_h2d_t *)adev->cmd_table->cfis;
+    memset(fis, 0, sizeof(fis_reg_h2d_t));
+    fis->fis_type = FIS_TYPE_REG_H2D;
+    fis->pmport = 0x80;
+    fis->command = ATA_CMD_PACKET;
+    fis->featurel = 1; // DMA
+    fis->device = 0;
+
+    memset(adev->cmd_table->acmd, 0, sizeof(adev->cmd_table->acmd));
+    adev->cmd_table->acmd[0] = ATAPI_CMD_READ_CAPACITY;
+
+    uint32_t spin = 1000000;
+    while ((adev->port->tfd & (ATA_DEV_BUSY | ATA_DEV_DRQ)) && --spin);
+    if (spin == 0) return -1;
+
+    adev->port->is = adev->port->is;
+    adev->port->ci = 1;
+
+    while (1) {
+        if ((adev->port->ci & 1) == 0) break;
+        if (adev->port->is & HBA_PxIS_TFES) return -2;
+    }
+
+    if (adev->port->is & HBA_PxIS_TFES) return -3;
+    if (adev->port->tfd & 1) return -4;
+
+    uint8_t *resp = (uint8_t *)adev->bounce_buf;
+    uint32_t last_lba = ((uint32_t)resp[0] << 24) |
+                        ((uint32_t)resp[1] << 16) |
+                        ((uint32_t)resp[2] << 8)  |
+                        ((uint32_t)resp[3]);
+
+    uint32_t block_size = ((uint32_t)resp[4] << 24) |
+                          ((uint32_t)resp[5] << 16) |
+                          ((uint32_t)resp[6] << 8)  |
+                          ((uint32_t)resp[7]);
+
+    if (block_size == 0) block_size = 2048;
+
+    *out_lba = last_lba;
+    *out_block_size = block_size;
+    return 0;
+}
+
+static int atapi_read_blocks(ahci_device_t *adev, uint64_t lba, uint32_t count, void *buf, uint32_t sector_size) {
+    if (!adev || !adev->port || !buf || count == 0) return -1;
+
+    uint32_t max_blocks = adev->bounce_buf_size / sector_size;
+    if (max_blocks == 0) max_blocks = 1;
+
+    uint8_t *cur_buf = (uint8_t *)buf;
+
+    while (count > 0) {
+        uint32_t chunk = (count > max_blocks) ? max_blocks : count;
+        uint32_t byte_count = chunk * sector_size;
+
+        hba_cmd_header_t *hdr = &adev->cmd_header[0];
+        hdr->flags = (sizeof(fis_reg_h2d_t) / sizeof(uint32_t)) | (1 << 5); // A = 1 (ATAPI)
+        hdr->prdtl = 1;
+        hdr->prdbc = 0;
+
+        adev->cmd_table->prdt_entry[0].dba = (uint32_t)(uintptr_t)adev->bounce_buf;
+        adev->cmd_table->prdt_entry[0].dbau = 0;
+        adev->cmd_table->prdt_entry[0].reserved = 0;
+        adev->cmd_table->prdt_entry[0].dbc = (byte_count - 1) | (1U << 31);
+
+        fis_reg_h2d_t *fis = (fis_reg_h2d_t *)adev->cmd_table->cfis;
+        memset(fis, 0, sizeof(fis_reg_h2d_t));
+        fis->fis_type = FIS_TYPE_REG_H2D;
+        fis->pmport = 0x80;
+        fis->command = ATA_CMD_PACKET;
+        fis->featurel = 1; // DMA
+        fis->device = 0;
+
+        memset(adev->cmd_table->acmd, 0, sizeof(adev->cmd_table->acmd));
+        adev->cmd_table->acmd[0] = ATAPI_CMD_READ12;
+        adev->cmd_table->acmd[1] = 0;
+        adev->cmd_table->acmd[2] = (uint8_t)(lba >> 24);
+        adev->cmd_table->acmd[3] = (uint8_t)(lba >> 16);
+        adev->cmd_table->acmd[4] = (uint8_t)(lba >> 8);
+        adev->cmd_table->acmd[5] = (uint8_t)(lba);
+        adev->cmd_table->acmd[6] = (uint8_t)(chunk >> 24);
+        adev->cmd_table->acmd[7] = (uint8_t)(chunk >> 16);
+        adev->cmd_table->acmd[8] = (uint8_t)(chunk >> 8);
+        adev->cmd_table->acmd[9] = (uint8_t)(chunk);
+        adev->cmd_table->acmd[10] = 0;
+        adev->cmd_table->acmd[11] = 0;
+
+        uint32_t spin = 1000000;
+        while ((adev->port->tfd & (ATA_DEV_BUSY | ATA_DEV_DRQ)) && --spin);
+        if (spin == 0) {
+            printf("ahci: atapi порт %d занят!\n", adev->port_num);
+            return -2;
+        }
+
+        adev->port->is = adev->port->is;
+        adev->port->ci = 1;
+
+        while (1) {
+            if ((adev->port->ci & 1) == 0) break;
+            if (adev->port->is & HBA_PxIS_TFES) {
+                printf("ahci: atapi TFES при чтении LBA=%u!\n", (uint32_t)lba);
+                return -3;
+            }
+        }
+
+        if (adev->port->is & HBA_PxIS_TFES) return -4;
+        if (adev->port->tfd & 1) return -5;
+
+        memcpy(cur_buf, adev->bounce_buf, byte_count);
+
+        lba += chunk;
+        cur_buf += byte_count;
+        count -= chunk;
+    }
+
+    return 0;
+}
+
+static int ahci_transfer_ata(ahci_device_t *adev, bool write, uint64_t lba, uint32_t count, void *buf) {
     if (!adev || !adev->port || !buf || count == 0) return -1;
 
     uint32_t max_sectors = adev->bounce_buf_size / 512;
@@ -188,18 +318,27 @@ static int ahci_transfer(ahci_device_t *adev, bool write, uint64_t lba, uint32_t
 int ahci_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
     if (!dev || !dev->priv) return -1;
     ahci_device_t *adev = (ahci_device_t *)dev->priv;
-    return ahci_transfer(adev, false, lba, count, buf);
+    if (adev->is_atapi) {
+        return atapi_read_blocks(adev, lba, count, buf, dev->sector_size);
+    }
+    return ahci_transfer_ata(adev, false, lba, count, buf);
 }
 
 int ahci_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
     if (!dev || !dev->priv) return -1;
     ahci_device_t *adev = (ahci_device_t *)dev->priv;
-    return ahci_transfer(adev, true, lba, count, (void *)buf);
+    if (adev->is_atapi) {
+        return -3; // Read-only media
+    }
+    return ahci_transfer_ata(adev, true, lba, count, (void *)buf);
 }
 
 int ahci_flush(block_device_t *dev) {
     if (!dev || !dev->priv) return -1;
     ahci_device_t *adev = (ahci_device_t *)dev->priv;
+    if (adev->is_atapi) {
+        return 0;
+    }
 
     hba_cmd_header_t *hdr = &adev->cmd_header[0];
     hdr->flags = (sizeof(fis_reg_h2d_t) / sizeof(uint32_t)) | (1 << 6);
@@ -236,7 +375,7 @@ static const block_ops_t ahci_ops = {
     .flush = ahci_flush
 };
 
-static void ahci_init_port(hba_port_t *port, int port_no) {
+static void ahci_init_port(hba_port_t *port, int port_no, bool is_atapi) {
     ahci_port_stop(port);
 
     void *clb_page = pmm_alloc();
@@ -293,16 +432,38 @@ static void ahci_init_port(hba_port_t *port, int port_no) {
     }
     adev->port = port;
     adev->port_num = port_no;
+    adev->is_atapi = is_atapi;
     adev->cmd_header = cmd_hdr;
     adev->cmd_table = (hba_cmd_tbl_t *)tbl_page;
     adev->bounce_buf = bounce;
     adev->bounce_buf_size = bounce_pages * 4096;
 
     uint64_t total_sectors = 0;
-    int ident_res = ahci_identify(adev, &total_sectors);
-    if (ident_res != 0 || total_sectors == 0) {
-        printf("ahci: не удалось выполнить IDENTIFY на порту %d (код=%d)\n", port_no, ident_res);
-        return;
+    uint32_t sector_size = 512;
+    bool read_only = false;
+
+    if (is_atapi) {
+        uint32_t last_lba = 0;
+        uint32_t blk_size = 2048;
+        int cap_res = atapi_read_capacity(adev, &last_lba, &blk_size);
+        if (cap_res != 0 || last_lba == 0) {
+            // Диск отсутствует в приводе
+            pmm_free(adev->bounce_buf);
+            pmm_free(adev->cmd_table);
+            kfree(adev);
+            return;
+        }
+        total_sectors = (uint64_t)last_lba + 1;
+        sector_size = blk_size;
+        read_only = true;
+    } else {
+        int ident_res = ahci_identify_ata(adev, &total_sectors);
+        if (ident_res != 0 || total_sectors == 0) {
+            printf("ahci: не удалось выполнить IDENTIFY на порту %d (код=%d)\n", port_no, ident_res);
+            return;
+        }
+        sector_size = 512;
+        read_only = false;
     }
 
     block_device_t *blk = (block_device_t *)kmalloc(sizeof(block_device_t));
@@ -313,9 +474,10 @@ static void ahci_init_port(hba_port_t *port, int port_no) {
     }
     memset(blk, 0, sizeof(block_device_t));
     make_ahci_name(blk->name, ahci_disk_counter++);
-    blk->sector_size = 512;
+    blk->sector_size = sector_size;
     blk->total_sectors = total_sectors;
-    blk->read_only = false;
+    blk->read_only = read_only;
+    blk->hotplug = (port->cmd & (1 << 18)) != 0 || is_atapi; // HPCP (Hot Plug Capable Port) или ATAPI
     blk->ops = &ahci_ops;
     blk->priv = adev;
 
@@ -367,7 +529,9 @@ int ahci_init(pci_device_t *pci_dev) {
 
             if (det == HBA_PORT_DET_PRESENT && ipm == HBA_PORT_IPM_ACTIVE) {
                 if (port->sig == SATA_SIG_ATA) {
-                    ahci_init_port(port, i);
+                    ahci_init_port(port, i, false);
+                } else if (port->sig == SATA_SIG_ATAPI) {
+                    ahci_init_port(port, i, true);
                 }
             }
         }

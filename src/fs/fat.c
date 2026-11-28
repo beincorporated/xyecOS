@@ -51,6 +51,8 @@ typedef struct __attribute__((packed)) {
             char     fs_type[8];
         } fat32;
     } ext;
+    uint8_t  boot_code[420];
+    uint16_t boot_signature_55aa;
 } fat_bpb_t;
 
 typedef struct __attribute__((packed)) {
@@ -373,6 +375,35 @@ fat_fs_t *fat_mount(block_device_t *dev) {
     fat_bpb_t *bpb = (fat_bpb_t *)sec;
     if (bpb->bytes_per_sector == 0 || bpb->sectors_per_cluster == 0 || bpb->num_fats == 0) {
         kfree(sec);
+        printf("fat: неверная разметка! (bytes per sector/sectors per cluster/num fats равен 0)\n");
+        return NULL;
+    }
+
+    if (bpb->boot_signature_55aa != 0xAA55) {
+        printf("fat: неверная разметка! (сигнатура 0x55aa не обнаружена)\n");
+        return NULL;
+    }
+    
+    uint16_t bps = bpb->bytes_per_sector;
+    if (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) {
+        printf("fat: неверная разметка! (bytes per sector не кратен 512 либо слишком большой)\n");
+        return NULL;
+    }
+    
+    uint8_t spc = bpb->sectors_per_cluster;
+    if (spc == 0 || (spc & (spc - 1)) != 0) {
+        printf("fat: неверная разметка! (sectors per cluster не кратен 2 либо равен 0)\n");
+        return NULL;
+    }
+    
+    if (bpb->reserved_sectors == 0 || bpb->num_fats == 0 || bpb->num_fats > 4) {
+        printf("fat: неверная разметка! (нет зарезервированной области либо неккоректное количество копий FAT)\n");
+        return NULL;
+    }
+    
+    uint32_t total_sectors = bpb->total_sectors_16 ? bpb->total_sectors_16 : bpb->total_sectors_32;
+    if (total_sectors == 0 || total_sectors > dev->total_sectors) {
+        printf("fat: неверная разметка! (количество секторов равно нулю либо превышает количество секторов устройства)\n");
         return NULL;
     }
 
@@ -391,7 +422,6 @@ fat_fs_t *fat_mount(block_device_t *dev) {
     fs->fat_start_lba       = bpb->reserved_sectors;
 
     fs->fat_size_sectors = (bpb->fat_size_16 != 0) ? bpb->fat_size_16 : bpb->ext.fat32.fat_size_32;
-    uint32_t total_sectors = (bpb->total_sectors_16 != 0) ? bpb->total_sectors_16 : bpb->total_sectors_32;
 
     fs->root_dir_sectors = ((bpb->root_entry_count * 32) + (fs->bytes_per_sector - 1)) / fs->bytes_per_sector;
     fs->root_dir_start_lba = fs->fat_start_lba + (fs->num_fats * fs->fat_size_sectors);

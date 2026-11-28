@@ -22,6 +22,16 @@ static inline __attribute__((always_inline)) void outsw(uint16_t port, const voi
     );
 }
 
+static inline __attribute__((always_inline)) uint16_t inw(uint16_t port) {
+    uint16_t value;
+    __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline __attribute__((always_inline)) void outw(uint16_t port, uint16_t value) {
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
 static inline __attribute__((always_inline)) uint8_t inb(uint16_t port) {
     uint8_t value;
     __asm__ volatile ("inb %1, %0"

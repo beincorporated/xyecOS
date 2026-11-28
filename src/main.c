@@ -18,6 +18,8 @@
 #include "cmdline.h"
 #include "fs/fat.h"
 #include "ahci.h"
+#include "ide.h"
+#include "part.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -95,6 +97,9 @@ void pcisetupdev(pci_device_t *dev) {
     if (dev->class_code == 0x01 && dev->subclass == 0x06) {
         printf("ahci: найден SATA AHCI контроллер [%x:%x]\n", dev->vendor_id, dev->device_id);
         ahci_init(dev);
+    } else if (dev->class_code == 0x01 && dev->subclass == 0x01) {
+        printf("ide: найден IDE контроллер [%x:%x]\n", dev->vendor_id, dev->device_id);
+        ide_init(dev);
     }
 }
 
@@ -231,6 +236,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 	    printf("pci: девайс %d на %x:%x.%x [%x:%x]\n", i, dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
 	    pcisetupdev(dev);
 	}
+	part_init();
 	bool wehavebootfrom = cmdline_get(kernel_cmdline, "bootfrom", bootfrom, 16);
 	if (!wehavebootfrom) {
 		printf("не указано откуда загружаться!\n");
@@ -242,6 +248,12 @@ void kmain(uint32_t magic, uint32_t addr) {
 		block_device_t *bootdev = drivelayer_find(bootfrom);
 		if (bootdev) {
 			root_fs = fat_mount(bootdev);
+			if (!root_fs) {
+				printf("на диске неверная разметка FAT\n");
+				fb_draw_string(0, 0, "на диске неверная разметка FAT", 0xFF5555, 0, true);
+				fb_swap();
+				while (1);
+			}
 		} else {
 			printf("%s не найден!\n", bootfrom);
 		}
