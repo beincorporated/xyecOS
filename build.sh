@@ -26,12 +26,14 @@ SRCS="
 	src/pci.c
 	src/cmdline.c
 	src/layers/drivelayer.c
+	src/fs/fat.c
 "
 ASMSRCS="
 	src/boot/entry.asm
 	src/switch.asm
 	src/int.asm
 	static/bootlogo.asm
+	static/ter.asm
 "
 OBJS=""
 for src in $SRCS; do

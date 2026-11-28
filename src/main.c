@@ -16,9 +16,11 @@
 #include "drivelayer.h"
 #include "string.h"
 #include "cmdline.h"
+#include "fs/fat.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
+fat_fs_t *root_fs = NULL;
 const char *kernel_cmdline = "";
 uintptr_t mb2;
 uint8_t *fb_addr;
@@ -221,13 +223,22 @@ void kmain(uint32_t magic, uint32_t addr) {
 	    printf("pci: девайс %d на %x:%x.%x [%x:%x]\n", i, dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
 	    pcidevsetup(dev);
 	}
-	fb_clear(0,0,0);
-	fb_swap();
 	bool wehavebootfrom = cmdline_get(kernel_cmdline, "bootfrom", bootfrom, 16);
 	if (!wehavebootfrom) {
-		printf("не указано откуда загружаться, пробуем все диски.\n");
+		printf("не указано откуда загружаться!\n");
+		fb_draw_string(0, 0, "не указано откуда загружаться!", 0xFF5555, 0, true);
+		fb_swap();
+		while (1);
 	} else {
 		printf("указано загружаться с %s\n", bootfrom);
+		block_device_t *bootdev = drivelayer_find(bootfrom);
+		if (bootdev) {
+			root_fs = fat_mount(bootdev);
+		} else {
+			printf("%s не найден!\n", bootfrom);
+		}
 	}
+	fb_clear(0,0,0);
+	fb_swap();
 	while (1);
 }

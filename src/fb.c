@@ -309,3 +309,157 @@ int fb_draw_qoi(const void *data, size_t size, int32_t dst_x, int32_t dst_y) {
 
     return 0;
 }
+
+extern const uint8_t ter_psf_start[];
+extern const uint8_t ter_psf_end[];
+
+#define PSF1_MAGIC             0x0436
+#define PSF1_MODE512           0x01
+#define PSF1_MODEHASTAB        0x02
+#define PSF1_MODEHASSEQ        0x04
+
+#define PSF2_MAGIC             0x864ab572
+#define PSF2_HAS_UNICODE_TABLE 0x01
+
+typedef struct __attribute__((packed)) {
+    uint16_t magic;
+    uint8_t  mode;
+    uint8_t  charsize;
+} psf1_header_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t headersize;
+    uint32_t flags;
+    uint32_t numglyph;
+    uint32_t bytesperglyph;
+    uint32_t height;
+    uint32_t width;
+} psf2_header_t;
+
+static uint32_t utf8_next_codepoint(const char **str) {
+    const uint8_t *s = (const uint8_t *)(*str);
+    uint8_t c0 = s[0];
+
+    if (c0 < 0x80) {
+        (*str) += 1;
+        return c0;
+    }
+    if ((c0 & 0xE0) == 0xC0 && s[1]) {
+        (*str) += 2;
+        return ((uint32_t)(c0 & 0x1F) << 6) | (s[1] & 0x3F);
+    }
+    if ((c0 & 0xF0) == 0xE0 && s[1] && s[2]) {
+        (*str) += 3;
+        return ((uint32_t)(c0 & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+    }
+    if ((c0 & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        (*str) += 4;
+        return ((uint32_t)(c0 & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+               ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+    }
+    (*str) += 1;
+    return '?';
+}
+
+static uint32_t psf1_find_glyph(const psf1_header_t *hdr, const uint8_t *file_end, uint32_t codepoint) {
+    uint32_t numglyph = (hdr->mode & PSF1_MODE512) ? 512 : 256;
+
+    if (!(hdr->mode & (PSF1_MODEHASTAB | PSF1_MODEHASSEQ))) {
+        return (codepoint < numglyph) ? codepoint : 0;
+    }
+
+    const uint16_t *tab = (const uint16_t *)((const uint8_t *)hdr + sizeof(psf1_header_t) + numglyph * hdr->charsize);
+    const uint16_t *end = (const uint16_t *)file_end;
+    uint32_t glyph_idx = 0;
+
+    while (tab < end && glyph_idx < numglyph) {
+        uint16_t val = *tab++;
+        if (val == 0xFFFF) {
+            glyph_idx++;
+            continue;
+        }
+        if (val == 0xFFFE) {
+            while (tab < end && *tab != 0xFFFF) tab++;
+            continue;
+        }
+        if (val == codepoint) return glyph_idx;
+    }
+    return 0;
+}
+
+static uint32_t psf2_find_glyph(const psf2_header_t *hdr, const uint8_t *file_end, uint32_t codepoint) {
+    if (!(hdr->flags & PSF2_HAS_UNICODE_TABLE)) {
+        return (codepoint < hdr->numglyph) ? codepoint : 0;
+    }
+
+    const uint8_t *tab = (const uint8_t *)hdr + hdr->headersize + (hdr->numglyph * hdr->bytesperglyph);
+    uint32_t glyph_idx = 0;
+
+    while (tab < file_end && glyph_idx < hdr->numglyph) {
+        if (*tab == 0xFF) {
+            glyph_idx++;
+            tab++;
+            continue;
+        }
+        if (*tab == 0xFE) {
+            while (tab < file_end && *tab != 0xFF) tab++;
+            continue;
+        }
+        const char *p = (const char *)tab;
+        uint32_t cp = utf8_next_codepoint(&p);
+        tab = (const uint8_t *)p;
+        if (cp == codepoint) return glyph_idx;
+    }
+    return 0;
+}
+
+void fb_draw_string(uint32_t x, uint32_t y, const char *str, uint32_t fg_rgb, uint32_t bg_rgb, bool transparent_bg) {
+    if (!backbuffer || !str) return;
+
+    const psf1_header_t *h1 = (const psf1_header_t *)ter_psf_start;
+    const psf2_header_t *h2 = (const psf2_header_t *)ter_psf_start;
+
+    bool is_psf1 = (h1->magic == PSF1_MAGIC);
+    bool is_psf2 = (h2->magic == PSF2_MAGIC);
+    if (!is_psf1 && !is_psf2) return;
+
+    const uint8_t *glyphs_base = is_psf1 ? (ter_psf_start + sizeof(psf1_header_t))
+                                         : (ter_psf_start + h2->headersize);
+    uint32_t width         = is_psf1 ? 8 : h2->width;
+    uint32_t height        = is_psf1 ? h1->charsize : h2->height;
+    uint32_t bytesperglyph = is_psf1 ? h1->charsize : h2->bytesperglyph;
+    uint32_t bytes_per_row = (width + 7) / 8;
+
+    uint32_t fg_packed = fb_pack_color((fg_rgb >> 16) & 0xFF, (fg_rgb >> 8) & 0xFF, fg_rgb & 0xFF);
+    uint32_t bg_packed = fb_pack_color((bg_rgb >> 16) & 0xFF, (bg_rgb >> 8) & 0xFF, bg_rgb & 0xFF);
+
+    uint32_t cur_x = x;
+    while (*str) {
+        if (*str == '\n') {
+            cur_x = x;
+            y += height;
+            str++;
+            continue;
+        }
+
+        uint32_t cp = utf8_next_codepoint(&str);
+        uint32_t idx = is_psf1 ? psf1_find_glyph(h1, ter_psf_end, cp)
+                               : psf2_find_glyph(h2, ter_psf_end, cp);
+        const uint8_t *glyph = glyphs_base + (idx * bytesperglyph);
+
+        for (uint32_t gy = 0; gy < height; gy++) {
+            const uint8_t *row_bits = glyph + (gy * bytes_per_row);
+            for (uint32_t gx = 0; gx < width; gx++) {
+                uint8_t bit = row_bits[gx / 8] & (0x80 >> (gx % 8));
+                if (bit) {
+                    fb_put_pixel_raw(cur_x + gx, y + gy, fg_packed);
+                } else if (!transparent_bg) {
+                    fb_put_pixel_raw(cur_x + gx, y + gy, bg_packed);
+                }
+            }
+        }
+        cur_x += width;
+    }
+}
