@@ -27,9 +27,10 @@ void timer_handler() {
 	schedule();
 }
 
+uint32_t timer_ticks_get(void) {
+	return timer_ticks;
+}
+
 void sleep(int ms) {
-	uint32_t end_at = timer_ticks + ms; 
-	while (timer_ticks < end_at) {
-		__asm__ volatile ("hlt");
-	}
+	task_sleep(ms);
 }

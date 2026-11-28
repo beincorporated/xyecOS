@@ -5,6 +5,7 @@
 #include "gdt.h"
 #include "string.h"
 #include "screen.h"
+#include "pit.h"
 
 extern void switch_context(uint32_t *old_esp, uint32_t new_esp, uint32_t new_cr3);
 extern void enter_user_mode(void);
@@ -12,6 +13,68 @@ extern void enter_user_mode(void);
 task_t *current_task = NULL;
 static task_t *task_list_head = NULL;
 static uint32_t next_pid = 1;
+
+#define STACK_ZONE_BASE 0xE0000000
+#define STACK_ZONE_END  0xEF000000
+#define STACK_SLOT_SIZE (TASK_GUARD_SIZE + TASK_STACK_SIZE)
+#define STACK_SLOT_MAX  ((STACK_ZONE_END - STACK_ZONE_BASE) / STACK_SLOT_SIZE)
+
+static uintptr_t stack_zone_next = STACK_ZONE_BASE;
+static uint32_t stack_free_slots[STACK_SLOT_MAX];
+static size_t stack_free_count = 0;
+
+static uintptr_t task_stack_alloc(void) {
+    uintptr_t slot;
+    if (stack_free_count > 0) {
+        slot = stack_free_slots[--stack_free_count];
+    } else {
+        if (stack_zone_next + STACK_SLOT_SIZE > STACK_ZONE_END) {
+            print("задачи: не удалось выделить стек\n");
+            return 0;
+        }
+        slot = stack_zone_next;
+        stack_zone_next += STACK_SLOT_SIZE;
+    }
+
+    for (uintptr_t off = TASK_GUARD_SIZE; off < STACK_SLOT_SIZE; off += 4096) {
+        void *phys = pmm_alloc();
+        if (!phys) {
+            print("задачи: не удалось выделить стек\n");
+            for (uintptr_t back = TASK_GUARD_SIZE; back < off; back += 4096) {
+                uintptr_t phys2 = vmm_get_phys(kernel_dir, slot + back);
+                vmm_unmap_page(kernel_dir, slot + back);
+                if (phys2) pmm_free((void *)phys2);
+            }
+            stack_free_slots[stack_free_count++] = slot;
+            return 0;
+        }
+        vmm_map_page(kernel_dir, slot + off, (uintptr_t)phys, PAGE_PRESENT | PAGE_WRITABLE);
+        memset((void *)(slot + off), 0, 4096);
+    }
+
+    return slot + TASK_GUARD_SIZE;
+}
+
+static void task_stack_free(void *stack_base) {
+    if (!stack_base) return;
+
+    uintptr_t slot = (uintptr_t)stack_base - TASK_GUARD_SIZE;
+    if (slot < STACK_ZONE_BASE || slot + STACK_SLOT_SIZE > stack_zone_next ||
+        ((slot - STACK_ZONE_BASE) % STACK_SLOT_SIZE) != 0) {
+        print("задачи: невалидный стек!\n");
+        return;
+    }
+
+    for (uintptr_t off = TASK_GUARD_SIZE; off < STACK_SLOT_SIZE; off += 4096) {
+        uintptr_t phys = vmm_get_phys(kernel_dir, slot + off);
+        vmm_unmap_page(kernel_dir, slot + off);
+        if (phys) pmm_free((void *)phys);
+    }
+
+    if (stack_free_count < STACK_SLOT_MAX) {
+        stack_free_slots[stack_free_count++] = slot;
+    }
+}
 
 static inline uint32_t irq_save(void) {
     uint32_t eflags;
@@ -55,7 +118,7 @@ static void task_destroy(task_t *t) {
     }
 
     if (t->stack_base) {
-        kfree(t->stack_base);
+        task_stack_free(t->stack_base);
         t->stack_base = NULL;
     }
 
@@ -85,7 +148,7 @@ task_t *task_create(void (*entry_point)(void)) {
     task_t *t = (task_t *)kmalloc(sizeof(task_t));
     if (!t) return NULL;
 
-    t->stack_base = kmalloc(TASK_STACK_SIZE);
+    t->stack_base = (void *)task_stack_alloc();
     if (!t->stack_base) {
         kfree(t);
         return NULL;
@@ -117,12 +180,27 @@ task_t *task_create(void (*entry_point)(void)) {
     return t;
 }
 
+static void task_wake_expired(void) {
+    if (!task_list_head) return;
+
+    uint32_t now = timer_ticks_get();
+    task_t *curr = task_list_head->next;
+
+    while (curr != task_list_head) {
+        if (curr->state == TASK_BLOCKED && now >= curr->wakeup_tick) {
+            curr->state = TASK_READY;
+        }
+        curr = curr->next;
+    }
+}
+
 void schedule(void) {
     if (!current_task) return;
 
     uint32_t flags = irq_save();
 
     task_reap_zombies();
+    task_wake_expired();
 
     task_t *prev = current_task;
     if (prev->state == TASK_RUNNING) {
@@ -137,9 +215,7 @@ void schedule(void) {
                 next = task_list_head;
                 break;
             }
-            if (prev->state == TASK_READY) {
-                prev->state = TASK_RUNNING;
-            }
+            prev->state = TASK_RUNNING;
             irq_restore(flags);
             return;
         }
@@ -182,11 +258,28 @@ void task_exit(int code) {
     }
 }
 
+void task_sleep(uint32_t ms) {
+    if (!current_task) {
+        uint32_t end_at = timer_ticks_get() + ms;
+        while (timer_ticks_get() < end_at) {
+            __asm__ volatile ("hlt");
+        }
+        return;
+    }
+
+    uint32_t flags = irq_save();
+    current_task->state = TASK_BLOCKED;
+    current_task->wakeup_tick = timer_ticks_get() + ms;
+    irq_restore(flags);
+
+    schedule();
+}
+
 task_t *task_create_user(void (*entry_point)(void), void *user_stack_top, page_directory_t *pdir) {
     task_t *t = (task_t *)kmalloc(sizeof(task_t));
     if (!t) return NULL;
 
-    t->stack_base = kmalloc(TASK_STACK_SIZE);
+    t->stack_base = (void *)task_stack_alloc();
     if (!t->stack_base) {
         kfree(t);
         return NULL;

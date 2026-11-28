@@ -1,6 +1,7 @@
 #include "heap.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "locks.h"
 #include "screen.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@ struct block_header {
 
 static struct block_header *heap_start = NULL;
 static uintptr_t heap_end_virt = 0;
+static spinlock_t heap_lock;
 
 static inline size_t align16(size_t val) {
     return (val + 15) & ~15;
@@ -37,18 +39,12 @@ static int heap_expand(size_t pages) {
             for (size_t j = 0; j < i; j++) {
                 uintptr_t rollback_virt = start_virt + (j * 4096);
                 vmm_unmap_page(kernel_dir, rollback_virt);
-                if (current_dir && current_dir != kernel_dir) {
-                    vmm_unmap_page(current_dir, rollback_virt);
-                }
             }
             heap_end_virt = start_virt;
             return 0;
         }
 
         vmm_map_page(kernel_dir, heap_end_virt, (uintptr_t)phys, PAGE_PRESENT | PAGE_WRITABLE);
-        if (current_dir && current_dir != kernel_dir) {
-            vmm_map_page(current_dir, heap_end_virt, (uintptr_t)phys, PAGE_PRESENT | PAGE_WRITABLE);
-        }
 
         heap_end_virt += 4096;
     }
@@ -77,6 +73,7 @@ void heap_init(uintptr_t start_addr, size_t initial_pages) {
     heap_start->is_free = 1;
     heap_start->next = NULL;
     heap_start->prev = NULL;
+    spinlock_init(&heap_lock);
 
     printf("куча: готов на 0x%x (размер: %u КиБ)\n",
            (unsigned int)start_addr, (unsigned int)(initial_pages * 4));
@@ -99,7 +96,7 @@ static void split_block_if_needed(struct block_header *block, size_t size) {
     }
 }
 
-void *kmalloc(size_t size) {
+static void *kmalloc_impl(size_t size) {
     if (size == 0 || !heap_start) return NULL;
 
     size = align16(size);
@@ -161,7 +158,14 @@ void *kmalloc(size_t size) {
     return (void *)((uint8_t *)target_block + HEADER_SIZE);
 }
 
-void kfree(void *ptr) {
+void *kmalloc(size_t size) {
+    spinlock_acquire(&heap_lock);
+    void *ptr = kmalloc_impl(size);
+    spinlock_release(&heap_lock);
+    return ptr;
+}
+
+static void kfree_impl(void *ptr) {
     if (!ptr) return;
 
     struct block_header *header = (struct block_header *)((uint8_t *)ptr - HEADER_SIZE);
@@ -201,4 +205,10 @@ void kfree(void *ptr) {
             header->next->prev = header->prev;
         }
     }
+}
+
+void kfree(void *ptr) {
+    spinlock_acquire(&heap_lock);
+    kfree_impl(ptr);
+    spinlock_release(&heap_lock);
 }

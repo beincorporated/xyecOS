@@ -8,6 +8,8 @@
 
 #define MAX_KERNEL_MAPPED_RAM   0x100000000ULL
 #define PAGE_SIZE_4M_FLAG       0x080
+#define KERNEL_SPACE_BASE       0xC0000000u
+#define KERNEL_PDE_START        (KERNEL_SPACE_BASE >> 22)
 
 static page_directory_t kernel_dir_struct;
 page_directory_t *kernel_dir = &kernel_dir_struct;
@@ -70,7 +72,28 @@ void vmm_init(void) {
         kernel_pde_count = 1024;
     }
 
-    for (size_t i = 0; i < kernel_pde_count; i++) {
+    for (size_t i = KERNEL_PDE_START; i < 1024; i++) {
+        uint32_t *pt = (uint32_t *)pmm_alloc();
+        if (!pt) {
+            print("vmm: FATAL OOM в PT ядра!\n");
+            while (1) __asm__ volatile ("hlt");
+        }
+        memset(pt, 0, 4096);
+        kernel_dir->entries[i] = ((uint32_t)pt) | PAGE_PRESENT | PAGE_WRITABLE;
+    }
+
+    for (size_t i = KERNEL_PDE_START; i < kernel_pde_count; i++) {
+        uint32_t *pt = (uint32_t *)(kernel_dir->entries[i] & ~0xFFF);
+        for (size_t j = 0; j < 1024; j++) {
+            uintptr_t phys = (i << 22) | (j << 12);
+            if (phys < ram_bytes) {
+                pt[j] = (uint32_t)phys | PAGE_PRESENT | PAGE_WRITABLE;
+            }
+        }
+    }
+
+    size_t pde4m_count = kernel_pde_count < KERNEL_PDE_START ? kernel_pde_count : KERNEL_PDE_START;
+    for (size_t i = 0; i < pde4m_count; i++) {
         uint32_t phys_4m = (uint32_t)(i * 0x00400000ULL);
         kernel_dir->entries[i] = phys_4m | PAGE_PRESENT | PAGE_WRITABLE | PAGE_SIZE_4M_FLAG;
     }
@@ -180,10 +203,7 @@ page_directory_t *vmm_create_address_space(void) {
     new_dir->phys_addr = (uintptr_t)new_dir->entries;
     memset(new_dir->entries, 0, 4096);
 
-    for (size_t i = 0; i < kernel_pde_count; i++) {
-        new_dir->entries[i] = kernel_dir->entries[i];
-    }
-    for (size_t i = 768; i < 1024; i++) {
+    for (size_t i = 0; i < 1024; i++) {
         new_dir->entries[i] = kernel_dir->entries[i];
     }
 
@@ -193,13 +213,10 @@ page_directory_t *vmm_create_address_space(void) {
 void vmm_destroy_address_space(page_directory_t *dir) {
     if (!dir || dir == kernel_dir) return;
 
-    for (size_t i = 0; i < 1024; i++) {
+    for (size_t i = 0; i < KERNEL_PDE_START; i++) {
         uint32_t pde = dir->entries[i];
         if (pde & PAGE_PRESENT) {
-            if (i < kernel_pde_count && pde == kernel_dir->entries[i]) {
-                continue;
-            }
-            if (pde & PAGE_SIZE_4M_FLAG) {
+            if (pde == kernel_dir->entries[i] || (pde & PAGE_SIZE_4M_FLAG)) {
                 continue;
             }
 
@@ -221,6 +238,24 @@ void vmm_destroy_address_space(page_directory_t *dir) {
 
     pmm_free(dir->entries);
     kfree(dir);
+}
+
+uintptr_t vmm_get_phys(page_directory_t *dir, uintptr_t virt) {
+    if (!dir) return 0;
+
+    size_t pd_idx = virt >> 22;
+    size_t pt_idx = (virt >> 12) & 0x3FF;
+
+    uint32_t pde = dir->entries[pd_idx];
+    if (!(pde & PAGE_PRESENT)) return 0;
+    if (pde & PAGE_SIZE_4M_FLAG) {
+        return (pde & ~0x3FFFFF) + (virt & 0x3FFFFF);
+    }
+
+    uint32_t pte = ((uint32_t *)(pde & ~0xFFF))[pt_idx];
+    if (!(pte & PAGE_PRESENT)) return 0;
+
+    return pte & ~0xFFF;
 }
 
 void vmm_set_region_user(page_directory_t *dir, uintptr_t base, size_t size, int writable) {
@@ -249,6 +284,10 @@ int sys_map_page(uintptr_t virt, uintptr_t phys, uint32_t flags) {
 
     if (virt < USER_CODE_BASE) {
         return -2;
+    }
+
+    if (virt >= KERNEL_SPACE_BASE) {
+        return -4;
     }
 
     uintptr_t alloc_phys = (uintptr_t)pmm_alloc();
