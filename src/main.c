@@ -12,6 +12,7 @@
 #include "task.h"
 #include "heap.h"
 #include "fb.h"
+#include "pci.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -25,11 +26,8 @@ struct multiboot_tag_mmap *mmap_tag;
 extern const uint8_t logo_qoi_start[];
 extern const uint8_t logo_qoi_end[];
 bool fb_bgr;
-void bootanim() {
-	for (uint32_t i = 0; i < fb_width; i++) {
-		fb_draw_rect(i, fb_height - 10, 1, 10, 0, 255, 255);
-		fb_swap();
-	}
+void pcidevsetup(pci_device_t *dev) {
+	
 }
 void kmain(uint32_t magic, uint32_t addr) {
 	serial_init();
@@ -131,6 +129,14 @@ void kmain(uint32_t magic, uint32_t addr) {
 	task_init();
 	fb_init();
 	fb_draw_qoi(logo_qoi_start, size, fb_width / 2 - 160, fb_height / 2 - 100);
-	task_create(bootanim);
+	pci_init();
+	size_t count = pci_get_device_count();
+	for (size_t i = 0; i < count; i++) {
+	    pci_device_t *dev = pci_get_device(i);
+	    printf("pci: девайс %d на %x:%x.%x [%x:%x]\n", i, dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
+	    pcidevsetup(dev);
+	}
+	fb_clear(0,0,0);
+	fb_swap();
 	while (1);
 }

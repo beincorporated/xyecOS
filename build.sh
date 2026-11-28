@@ -23,6 +23,7 @@ SRCS="
 	src/task.c
 	src/vmm.c
 	src/fb.c
+	src/pci.c
 "
 ASMSRCS="
 	src/boot/entry.asm

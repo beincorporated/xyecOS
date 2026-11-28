@@ -48,4 +48,9 @@ extern struct idt_ptr   idtr;
 extern isr_func_t       isr_table[32];
 extern isr_func_t       irq_table[16];
 
+typedef void (*irq_handler_t)(void);
+
+void irq_install_handler(uint8_t irq, irq_handler_t handler);
+void irq_uninstall_handler(uint8_t irq);
+
 void idt_init(void);

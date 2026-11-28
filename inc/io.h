@@ -52,3 +52,13 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
     uint32_t high = (uint32_t)(val >> 32);
     __asm__ volatile ("wrmsr" : : "a"(low), "d"(high), "c"(msr));
 }
+
+static inline void outl(uint16_t port, uint32_t val) {
+    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"(port) : "memory");
+}
+
+static inline uint32_t inl(uint16_t port) {
+    uint32_t ret;
+    __asm__ volatile ("inl %1, %0" : "=a"(ret) : "Nd"(port) : "memory");
+    return ret;
+}

@@ -19,6 +19,20 @@ isr_func_t isr_table[32] = {
     isr24, isr25, isr26, isr27, isr28, isr29, isr30, isr31
 };
 
+static irq_handler_t irq_callbacks[16] = { 0 };
+
+void irq_install_handler(uint8_t irq, irq_handler_t handler) {
+    if (irq < 16) {
+        irq_callbacks[irq] = handler;
+    }
+}
+
+void irq_uninstall_handler(uint8_t irq) {
+    if (irq < 16) {
+        irq_callbacks[irq] = NULL;
+    }
+}
+
 isr_func_t irq_table[16] = {
     irq0, irq1, irq2, irq3, irq4, irq5, irq6, irq7,
     irq8, irq9, irq10, irq11, irq12, irq13, irq14, irq15
@@ -31,16 +45,13 @@ static inline uint32_t read_cr2(void) {
 void isr_handler(struct registers* regs) {
     if (regs->int_no >= 32 && regs->int_no <= 47) {
         uint8_t irq = regs->int_no - 32;
-        switch (irq) {
-        	case 0: {
-        		timer_handler();
-        		break;
-        	}
-        }
         if (irq >= 8) {
      		outb(0xA0, 0x20);
    		}
         outb(0x20, 0x20);
+        if (irq_callbacks[irq]) {
+            irq_callbacks[irq]();
+        }
         return;
     }
     if ((regs->cs & 3) == 3) {
