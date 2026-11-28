@@ -6,10 +6,12 @@ log() {
 }
 log "xyecOS builder"
 CC="clang"
-CFLAGS="-m32 -ffreestanding -O2 -Wall -Wextra -fno-pie -fno-stack-protector -mno-sse -mno-sse2 -mno-mmx -mstack-alignment=4"
+CFLAGS="-m32 -ffreestanding -O2 -Wall -Wextra -fno-pie -fno-stack-protector -mno-sse -mno-sse2 -mno-mmx -mstack-alignment=4 -Iinc"
 LDFLAGS="-m32 -nostdlib -no-pie -Wl,-T,linker.ld"
 SRCS="
 	src/main.c
+	src/screen/screen.c
+	src/screen/uart.c
 "
 ASMSRCS="
 	src/boot/entry.asm
