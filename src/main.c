@@ -17,6 +17,7 @@
 #include "string.h"
 #include "cmdline.h"
 #include "fs/fat.h"
+#include "ahci.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -90,8 +91,15 @@ int ramdisk_create(const char *name, void *addr, size_t size_bytes) {
 
     return 0;
 }
+void pcisetupdev(pci_device_t *dev) {
+    if (dev->class_code == 0x01 && dev->subclass == 0x06) {
+        printf("ahci: найден SATA AHCI контроллер [%x:%x]\n", dev->vendor_id, dev->device_id);
+        ahci_init(dev);
+    }
+}
+
 void pcidevsetup(pci_device_t *dev) {
-	
+    pcisetupdev(dev);
 }
 void kmain(uint32_t magic, uint32_t addr) {
 	serial_init();
@@ -221,7 +229,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 	for (size_t i = 0; i < count; i++) {
 	    pci_device_t *dev = pci_get_device(i);
 	    printf("pci: девайс %d на %x:%x.%x [%x:%x]\n", i, dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
-	    pcidevsetup(dev);
+	    pcisetupdev(dev);
 	}
 	bool wehavebootfrom = cmdline_get(kernel_cmdline, "bootfrom", bootfrom, 16);
 	if (!wehavebootfrom) {

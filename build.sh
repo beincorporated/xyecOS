@@ -25,6 +25,7 @@ SRCS="
 	src/fb.c
 	src/pci.c
 	src/cmdline.c
+	src/ahci.c
 	src/layers/drivelayer.c
 	src/fs/fat.c
 "
