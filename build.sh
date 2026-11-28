@@ -64,4 +64,5 @@ mkfs.fat -F 16 -n "ramdisk" ramdisk
 mcopy -i ramdisk build/test.xxx ::/
 gzip ramdisk
 mv ramdisk.gz iso/boot/
-grub2-mkrescue iso -o xyecOS.iso
+GRUB_RESCUE="$(command -v grub2-mkrescue || command -v grub-mkrescue)"
+"$GRUB_RESCUE" iso -o xyecOS.iso
