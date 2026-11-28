@@ -22,6 +22,7 @@ SRCS="
 	src/heap.c
 	src/task.c
 	src/vmm.c
+	src/fb.c
 "
 ASMSRCS="
 	src/boot/entry.asm

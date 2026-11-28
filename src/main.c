@@ -11,6 +11,7 @@
 #include "pit.h"
 #include "task.h"
 #include "heap.h"
+#include "fb.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -24,6 +25,12 @@ struct multiboot_tag_mmap *mmap_tag;
 extern const uint8_t logo_qoi_start[];
 extern const uint8_t logo_qoi_end[];
 bool fb_bgr;
+void bootanim() {
+	for (uint32_t i = 0; i < fb_width; i++) {
+		fb_draw_rect(i, fb_height - 10, 1, 10, 0, 255, 255);
+		fb_swap();
+	}
+}
 void kmain(uint32_t magic, uint32_t addr) {
 	serial_init();
 	printf("ядро:\nядро:  ХУЕСОС версии %s\nядро:\n", CONF_VERSION);
@@ -122,5 +129,8 @@ void kmain(uint32_t magic, uint32_t addr) {
 	vmm_init();
 	heap_init(KERNEL_HEAP_START, KERNEL_HEAP_INIT_PAGES);
 	task_init();
+	fb_init();
+	fb_draw_qoi(logo_qoi_start, size, fb_width / 2 - 160, fb_height / 2 - 100);
+	task_create(bootanim);
 	while (1);
 }
