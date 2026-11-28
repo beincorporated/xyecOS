@@ -12,9 +12,12 @@ SRCS="
 	src/main.c
 	src/screen/screen.c
 	src/screen/uart.c
+	src/fb/earlyfb.c
+	src/string.c
 "
 ASMSRCS="
 	src/boot/entry.asm
+	static/bootlogo.asm
 "
 OBJS=""
 for src in $SRCS; do
