@@ -24,6 +24,8 @@ SRCS="
 	src/vmm.c
 	src/fb.c
 	src/pci.c
+	src/cmdline.c
+	src/layers/drivelayer.c
 "
 ASMSRCS="
 	src/boot/entry.asm
@@ -48,4 +50,8 @@ log "ld"
 $CC $LDFLAGS $OBJS -o xyecOS.elf
 log "make iso..."
 mv xyecOS.elf iso/boot/
+dd if=/dev/zero of=ramdisk bs=1M count=16
+mkfs.fat -F 16 -n "ramdisk" ramdisk
+gzip ramdisk
+mv ramdisk.gz iso/boot/
 grub2-mkrescue iso -o xyecOS.iso

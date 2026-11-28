@@ -13,9 +13,13 @@
 #include "heap.h"
 #include "fb.h"
 #include "pci.h"
+#include "drivelayer.h"
+#include "string.h"
+#include "cmdline.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
+const char *kernel_cmdline = "";
 uintptr_t mb2;
 uint8_t *fb_addr;
 uint32_t fb_width;
@@ -26,6 +30,64 @@ struct multiboot_tag_mmap *mmap_tag;
 extern const uint8_t logo_qoi_start[];
 extern const uint8_t logo_qoi_end[];
 bool fb_bgr;
+typedef struct {
+    uint8_t *base;
+} ramdisk_priv_t;
+
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    char cmdline[32];
+} mb2_mod_info_t;
+char bootfrom[16];
+static mb2_mod_info_t saved_mods[10];
+static int saved_mods_count = 0;
+
+static int ramdisk_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
+    ramdisk_priv_t *priv = (ramdisk_priv_t *)dev->priv;
+    size_t offset = (size_t)(lba * dev->sector_size);
+    size_t bytes  = (size_t)(count * dev->sector_size);
+
+    memcpy(buf, priv->base + offset, bytes);
+    return 0;
+}
+
+static int ramdisk_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
+    ramdisk_priv_t *priv = (ramdisk_priv_t *)dev->priv;
+    size_t offset = (size_t)(lba * dev->sector_size);
+    size_t bytes  = (size_t)(count * dev->sector_size);
+
+    memcpy(priv->base + offset, buf, bytes);
+    return 0;
+}
+
+static const block_ops_t ramdisk_ops = {
+    .read  = ramdisk_read,
+    .write = ramdisk_write,
+    .flush = NULL
+};
+
+int ramdisk_create(const char *name, void *addr, size_t size_bytes) {
+    if (!name || !addr || size_bytes < 512) return -1;
+
+    block_device_t *dev = (block_device_t *)kmalloc(sizeof(block_device_t));
+    ramdisk_priv_t *priv = (ramdisk_priv_t *)kmalloc(sizeof(ramdisk_priv_t));
+    if (!dev || !priv) return -2;
+
+    memset(dev, 0, sizeof(block_device_t));
+    strncpy(dev->name, name, sizeof(dev->name) - 1);
+
+    priv->base         = (uint8_t *)addr;
+    dev->sector_size   = 512;
+    dev->total_sectors = size_bytes / 512;
+    dev->read_only     = false;
+    dev->ops           = &ramdisk_ops;
+    dev->priv          = priv;
+
+    drivelayer_register(dev);
+
+    return 0;
+}
 void pcidevsetup(pci_device_t *dev) {
 	
 }
@@ -37,11 +99,13 @@ void kmain(uint32_t magic, uint32_t addr) {
 	printf("mb2: размер структуры: %u байт\n", mb2size);
 	struct multiboot_tag *tag = (struct multiboot_tag *)(addr + 8);
 	printf("mb2: теги:\n");
+	char devchars = '0';
 	while (tag->type != MULTIBOOT_TAG_TYPE_END) {
 		switch (tag->type) {
 			case MULTIBOOT_TAG_TYPE_CMDLINE: {
 			    struct multiboot_tag_string *t = (struct multiboot_tag_string *)tag;
 			    printf("mb2:  командная строка: '%s'\n", t->string);
+			    kernel_cmdline = ((struct multiboot_tag_string *)tag)->string;
 			    break;
 			}
 			case MULTIBOOT_TAG_TYPE_BOOT_LOADER_NAME: {
@@ -59,6 +123,12 @@ void kmain(uint32_t magic, uint32_t addr) {
 			    struct multiboot_tag_module *t = (struct multiboot_tag_module *)tag;
 			    printf("mb2:  модуль [0x%x - 0x%x]: '%s' (%u байт)\n",
 			           t->mod_start, t->mod_end, t->cmdline, t->mod_end - t->mod_start);
+			    if (saved_mods_count < 10) {
+			        saved_mods[saved_mods_count].start = t->mod_start;
+			        saved_mods[saved_mods_count].end   = t->mod_end;
+			        saved_mods_count++;
+			    }
+			    
 			    break;
 			}
 			case MULTIBOOT_TAG_TYPE_MMAP: {
@@ -126,6 +196,21 @@ void kmain(uint32_t magic, uint32_t addr) {
 	pmm_init(mmap_tag, mb2, mb2size);
 	vmm_init();
 	heap_init(KERNEL_HEAP_START, KERNEL_HEAP_INIT_PAGES);
+	for (int i = 0; i < saved_mods_count; i++) {
+        uint32_t phys_start = saved_mods[i].start;
+        uint32_t phys_end   = saved_mods[i].end;
+
+        if (phys_end <= phys_start) continue;
+        size_t size = phys_end - phys_start;
+
+        char name[16] = "ram0";
+        name[3] = '0' + i;
+
+        void *virt_addr = (void *)(uintptr_t)phys_start;
+
+        int res = ramdisk_create(name, virt_addr, size);
+        if (res != 0) printf("ошибка рамдиска... %d\n", res);
+    }
 	task_init();
 	fb_init();
 	fb_draw_qoi(logo_qoi_start, size, fb_width / 2 - 160, fb_height / 2 - 100);
@@ -138,5 +223,11 @@ void kmain(uint32_t magic, uint32_t addr) {
 	}
 	fb_clear(0,0,0);
 	fb_swap();
+	bool wehavebootfrom = cmdline_get(kernel_cmdline, "bootfrom", bootfrom, 16);
+	if (!wehavebootfrom) {
+		printf("не указано откуда загружаться, пробуем все диски.\n");
+	} else {
+		printf("указано загружаться с %s\n", bootfrom);
+	}
 	while (1);
 }

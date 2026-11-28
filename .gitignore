@@ -1,4 +1,5 @@
 xyecOS.elf
 xyecOS.iso
 iso/boot/xyecOS.elf
+iso/boot/ramdisk.gz
 build
