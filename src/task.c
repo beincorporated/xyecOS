@@ -1,0 +1,292 @@
+#include "task.h"
+#include "heap.h"
+#include "vmm.h"
+#include "pmm.h"
+#include "gdt.h"
+#include "string.h"
+#include "screen.h"
+
+extern void switch_context(uint32_t *old_esp, uint32_t new_esp, uint32_t new_cr3);
+extern void enter_user_mode(void);
+
+task_t *current_task = NULL;
+static task_t *task_list_head = NULL;
+static uint32_t next_pid = 1;
+
+static inline uint32_t irq_save(void) {
+    uint32_t eflags;
+    __asm__ volatile ("pushf; pop %0; cli" : "=r"(eflags) : : "memory");
+    return eflags;
+}
+
+static inline void irq_restore(uint32_t eflags) {
+    __asm__ volatile ("push %0; popf" : : "r"(eflags) : "memory");
+}
+
+void task_init(void) {
+    current_task = (task_t *)kmalloc(sizeof(task_t));
+    if (!current_task) {
+        print("задачи: не удалось расположить память для главной задачи\n");
+        return;
+    }
+
+    current_task->id = 0;
+    current_task->state = TASK_RUNNING;
+    current_task->page_dir = kernel_dir;
+    current_task->stack_base = NULL;
+    current_task->next = current_task;
+
+    task_list_head = current_task;
+    print("задачи: готовы\n");
+}
+
+static void task_stub(void (*entry)(void)) {
+    __asm__ volatile ("sti");
+    entry();
+    task_exit(0);
+}
+
+static void task_destroy(task_t *t) {
+    if (!t || t->id == 0) return;
+
+    if (t->page_dir && t->page_dir != kernel_dir) {
+        vmm_destroy_address_space(t->page_dir);
+        t->page_dir = NULL;
+    }
+
+    if (t->stack_base) {
+        kfree(t->stack_base);
+        t->stack_base = NULL;
+    }
+
+    kfree(t);
+}
+
+static void task_reap_zombies(void) {
+    if (!task_list_head) return;
+
+    task_t *prev = task_list_head;
+    task_t *curr = task_list_head->next;
+
+    while (curr != task_list_head) {
+        if (curr->state == TASK_TERMINATED && curr != current_task) {
+            task_t *dead = curr;
+            prev->next = curr->next;
+            curr = curr->next;
+            task_destroy(dead);
+        } else {
+            prev = curr;
+            curr = curr->next;
+        }
+    }
+}
+
+task_t *task_create(void (*entry_point)(void)) {
+    task_t *t = (task_t *)kmalloc(sizeof(task_t));
+    if (!t) return NULL;
+
+    t->stack_base = kmalloc(TASK_STACK_SIZE);
+    if (!t->stack_base) {
+        kfree(t);
+        return NULL;
+    }
+
+    t->state = TASK_READY;
+    t->page_dir = kernel_dir;
+
+    uintptr_t top = ((uintptr_t)t->stack_base + TASK_STACK_SIZE) & ~0xF;
+    uint32_t *sp = (uint32_t *)top;
+    *(--sp) = 0;
+    *(--sp) = (uint32_t)entry_point;
+    *(--sp) = 0;
+    *(--sp) = (uint32_t)task_stub;
+
+    *(--sp) = 0; // ebp
+    *(--sp) = 0; // ebx
+    *(--sp) = 0; // esi
+    *(--sp) = 0; // edi
+
+    t->esp = (uint32_t)sp;
+
+    uint32_t flags = irq_save();
+    t->id = next_pid++;
+    t->next = task_list_head->next;
+    task_list_head->next = t;
+    irq_restore(flags);
+
+    return t;
+}
+
+void schedule(void) {
+    if (!current_task) return;
+
+    uint32_t flags = irq_save();
+
+    task_reap_zombies();
+
+    task_t *prev = current_task;
+    if (prev->state == TASK_RUNNING) {
+        prev->state = TASK_READY;
+    }
+
+    task_t *next = prev->next;
+    while (next->state != TASK_READY) {
+        next = next->next;
+        if (next == prev) {
+            if (prev->state == TASK_TERMINATED) {
+                next = task_list_head;
+                break;
+            }
+            if (prev->state == TASK_READY) {
+                prev->state = TASK_RUNNING;
+            }
+            irq_restore(flags);
+            return;
+        }
+    }
+
+    if (next == prev) {
+        prev->state = TASK_RUNNING;
+        irq_restore(flags);
+        return;
+    }
+
+    if (next->page_dir) {
+        current_dir = next->page_dir;
+    }
+
+    current_task = next;
+    current_task->state = TASK_RUNNING;
+
+    uint32_t cr3 = next->page_dir ? next->page_dir->phys_addr : kernel_dir->phys_addr;
+
+    if (next->stack_base) {
+        uint32_t kstack_top = (uint32_t)next->stack_base + TASK_STACK_SIZE;
+        tss_set_kernel_stack(kstack_top);
+    }
+
+    switch_context(&prev->esp, next->esp, cr3);
+
+    irq_restore(flags);
+}
+
+void task_exit(int code) {
+    uint32_t flags = irq_save();
+    current_task->state = TASK_TERMINATED;
+    irq_restore(flags);
+
+    schedule();
+
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+task_t *task_create_user(void (*entry_point)(void), void *user_stack_top, page_directory_t *pdir) {
+    task_t *t = (task_t *)kmalloc(sizeof(task_t));
+    if (!t) return NULL;
+
+    t->stack_base = kmalloc(TASK_STACK_SIZE);
+    if (!t->stack_base) {
+        kfree(t);
+        return NULL;
+    }
+
+    t->state = TASK_READY;
+    t->page_dir = pdir ? pdir : kernel_dir;
+
+    uintptr_t top = ((uintptr_t)t->stack_base + TASK_STACK_SIZE) & ~0xF;
+    uint32_t *sp = (uint32_t *)top;
+
+    *(--sp) = USER_DS;
+    *(--sp) = (uint32_t)user_stack_top;
+    *(--sp) = 0x202; // EFLAGS: IF=1
+    *(--sp) = USER_CS;
+    *(--sp) = (uint32_t)entry_point;
+
+    *(--sp) = (uint32_t)enter_user_mode;
+    *(--sp) = 0; // ebp
+    *(--sp) = 0; // ebx
+    *(--sp) = 0; // esi
+    *(--sp) = 0; // edi
+
+    t->esp = (uint32_t)sp;
+
+    uint32_t flags = irq_save();
+    t->id = next_pid++;
+    t->next = task_list_head->next;
+    task_list_head->next = t;
+    irq_restore(flags);
+
+    return t;
+}
+
+task_t *task_find_by_pid(uint32_t pid) {
+    if (!task_list_head || pid == 0) return NULL;
+
+    uint32_t flags = irq_save();
+    task_t *curr = task_list_head;
+    task_t *found = NULL;
+
+    do {
+        if (curr->id == pid && curr->state != TASK_TERMINATED) {
+            found = curr;
+            break;
+        }
+        curr = curr->next;
+    } while (curr != task_list_head);
+
+    irq_restore(flags);
+    return found;
+}
+
+int task_spawn(const void *binary_data, size_t size) {
+    if (!binary_data || size == 0) return -1;
+
+    page_directory_t *new_dir = vmm_create_address_space();
+    if (!new_dir) return -2;
+
+    size_t pages_needed = (size + 4095) / 4096;
+    if (pages_needed < 4) {
+        pages_needed = 4;
+    }
+
+    for (size_t i = 0; i < pages_needed; i++) {
+        void *phys_page = pmm_alloc();
+        if (!phys_page) {
+            vmm_destroy_address_space(new_dir);
+            return -3;
+        }
+
+        uintptr_t virt_dest = USER_CODE_BASE + (i * 4096);
+        vmm_map_page(new_dir, virt_dest, (uintptr_t)phys_page,
+                     PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+
+        memset(phys_page, 0, 4096);
+        if (i * 4096 < size) {
+            size_t bytes_to_copy = size - (i * 4096);
+            if (bytes_to_copy > 4096) {
+                bytes_to_copy = 4096;
+            }
+            memcpy(phys_page, (const uint8_t *)binary_data + (i * 4096), bytes_to_copy);
+        }
+    }
+
+    void *stack_phys = pmm_alloc();
+    if (!stack_phys) {
+        vmm_destroy_address_space(new_dir);
+        return -4;
+    }
+    memset(stack_phys, 0, 4096);
+
+    vmm_map_page(new_dir, USER_STACK_TOP - 4096, (uintptr_t)stack_phys,
+                 PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+
+    task_t *t = task_create_user((void (*)(void))USER_CODE_BASE, (void *)USER_STACK_TOP, new_dir);
+    if (!t) {
+        vmm_destroy_address_space(new_dir);
+        return -5;
+    }
+
+    return (int)t->id;
+}

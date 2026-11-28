@@ -14,9 +14,19 @@ SRCS="
 	src/screen/uart.c
 	src/fb/earlyfb.c
 	src/string.c
+	src/gdt.c
+	src/idt.c
+	src/pmm.c
+	src/pit.c
+	src/pic.c
+	src/heap.c
+	src/task.c
+	src/vmm.c
 "
 ASMSRCS="
 	src/boot/entry.asm
+	src/switch.asm
+	src/int.asm
 	static/bootlogo.asm
 "
 OBJS=""

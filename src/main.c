@@ -3,13 +3,24 @@
 #include "config.h"
 #include "earlyfb.h"
 #include "multiboot2.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "gdt.h"
+#include "idt.h"
+#include "pic.h"
+#include "pit.h"
+#include "task.h"
+#include "heap.h"
 #include <stdbool.h>
+#define KERNEL_HEAP_START 0xD0000000
+#define KERNEL_HEAP_INIT_PAGES 16
 uintptr_t mb2;
 uint8_t *fb_addr;
 uint32_t fb_width;
 uint32_t fb_height;
 uint8_t fb_bpp;
 uint32_t fb_pitch;
+struct multiboot_tag_mmap *mmap_tag;
 extern const uint8_t logo_qoi_start[];
 extern const uint8_t logo_qoi_end[];
 bool fb_bgr;
@@ -65,6 +76,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 			               entry->addr, entry->len, type_str);
 			    }
 			    printf("mb2:  !!! конец карты памяти\n", t->entry_size);
+			    mmap_tag = (struct multiboot_tag_mmap *)tag;
 			    break;
 			}
 			case MULTIBOOT_TAG_TYPE_FRAMEBUFFER: {
@@ -101,5 +113,14 @@ void kmain(uint32_t magic, uint32_t addr) {
 	printf("mb2: конец карты памяти\n");
 	size_t size = (size_t)(logo_qoi_end - logo_qoi_start);
 	earlyfb_draw_qoi(logo_qoi_start, size, fb_width / 2 - 160, fb_height / 2 - 100);
+	gdt_init();
+	idt_init();
+	pic_remap();
+	pit_init(1000);
+	__asm__ volatile ("sti");
+	pmm_init(mmap_tag, mb2, mb2size);
+	vmm_init();
+	heap_init(KERNEL_HEAP_START, KERNEL_HEAP_INIT_PAGES);
+	task_init();
 	while (1);
 }
