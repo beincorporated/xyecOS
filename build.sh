@@ -28,6 +28,8 @@ SRCS="
 	src/ahci.c
 	src/ide.c
 	src/part.c
+	src/syscall.c
+	src/ps2.c
 	src/layers/drivelayer.c
 	src/fs/fat.c
 "
@@ -53,10 +55,13 @@ for src in $ASMSRCS; do
 done
 log "ld"
 $CC $LDFLAGS $OBJS -o xyecOS.elf
+log "user as user/test.asm -> build/test.xxx"
+nasm -f bin user/test.asm -o build/test.xxx
 log "make iso..."
 mv xyecOS.elf iso/boot/
 dd if=/dev/zero of=ramdisk bs=1M count=16
 mkfs.fat -F 16 -n "ramdisk" ramdisk
+mcopy -i ramdisk build/test.xxx ::/
 gzip ramdisk
 mv ramdisk.gz iso/boot/
 grub2-mkrescue iso -o xyecOS.iso

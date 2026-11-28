@@ -20,6 +20,7 @@
 #include "ahci.h"
 #include "ide.h"
 #include "part.h"
+#include "ps2.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -208,6 +209,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 	pic_remap();
 	pit_init(1000);
 	__asm__ volatile ("sti");
+	ps2_init();
 	pmm_init(mmap_tag, mb2, mb2size);
 	vmm_init();
 	heap_init(KERNEL_HEAP_START, KERNEL_HEAP_INIT_PAGES);

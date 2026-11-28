@@ -48,3 +48,5 @@ typedef struct {
 
 int fat_read_dir(fat_fs_t *fs, const char *path,
                  fat_dir_entry_t *out_entries, uint32_t max_entries, uint32_t *out_count);
+
+int fat_get_file_size(fat_fs_t *fs, const char *path);

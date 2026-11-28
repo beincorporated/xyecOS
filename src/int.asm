@@ -104,7 +104,7 @@ IRQ 14, 46  ; Primary ATA Hard Disk
 IRQ 15, 47  ; Secondary ATA Hard Disk
 
 global isr128
-;extern syscall_handler
+extern syscall_handler
 
 isr128:
     push dword 0
@@ -131,7 +131,7 @@ isr128:
     mov gs, ax
 
     push esp
-    ;call syscall_handler
+    call syscall_handler
     add esp, 4
 
     pop gs

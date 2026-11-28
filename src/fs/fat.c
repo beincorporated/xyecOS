@@ -652,3 +652,18 @@ done:
     if (out_count) *out_count = count;
     return 0;
 }
+
+int fat_get_file_size(fat_fs_t *fs, const char *path) {
+    if (!fs || !path) return -1;
+
+    uint32_t parent_clus;
+    char fat_name[11];
+    if (resolve_path(fs, path, &parent_clus, fat_name) != 0 || fat_name[0] == '\0') return -1;
+
+    fat_dirent_t de;
+    if (dir_find_entry(fs, parent_clus, fat_name, &de, NULL, NULL) != 0) return -2;
+    if (de.attr & FAT_ATTR_DIRECTORY) return -3;
+    if (de.file_size > 0x7FFFFFFF) return -4;
+
+    return (int)de.file_size;
+}

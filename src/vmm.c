@@ -183,6 +183,9 @@ page_directory_t *vmm_create_address_space(void) {
     for (size_t i = 0; i < kernel_pde_count; i++) {
         new_dir->entries[i] = kernel_dir->entries[i];
     }
+    for (size_t i = 768; i < 1024; i++) {
+        new_dir->entries[i] = kernel_dir->entries[i];
+    }
 
     return new_dir;
 }
