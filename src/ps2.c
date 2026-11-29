@@ -40,6 +40,17 @@ static ps2_key_event_t keyboard_buffer[KEYBOARD_BUFFER_SIZE];
 static uint16_t kb_buf_head = 0;
 static uint16_t kb_buf_tail = 0;
 static volatile uint8_t last_scancode = 0;
+static bool kb_extended = false;
+
+static inline uint32_t ps2_irq_save(void) {
+    uint32_t eflags;
+    __asm__ volatile ("pushf; pop %0; cli" : "=r"(eflags) : : "memory");
+    return eflags;
+}
+
+static inline void ps2_irq_restore(uint32_t eflags) {
+    __asm__ volatile ("push %0; popf" : : "r"(eflags) : "memory");
+}
 
 static inline void ps2_wait_write(void) {
     uint32_t timeout = PS2_TIMEOUT;
@@ -167,6 +178,14 @@ void ps2_keyboard_irq_handler(void) {
 
     last_scancode = scancode;
 
+    if (scancode == 0xE0) {
+        kb_extended = true;
+        return;
+    }
+
+    bool ext = kb_extended;
+    kb_extended = false;
+
     bool released = (scancode & 0x80) != 0;
     uint8_t key = scancode & 0x7F;
 
@@ -174,13 +193,16 @@ void ps2_keyboard_irq_handler(void) {
     if (next_head != kb_buf_tail) {
         keyboard_buffer[kb_buf_head].scancode = key;
         keyboard_buffer[kb_buf_head].released = released;
+        keyboard_buffer[kb_buf_head].extended = ext;
         kb_buf_head = next_head;
     }
 }
 
 void ps2_mouse_get_state(ps2_mouse_state_t *state) {
     if (state) {
+        uint32_t flags = ps2_irq_save();
         *state = mouse_state;
+        ps2_irq_restore(flags);
     }
 }
 
@@ -205,13 +227,16 @@ bool ps2_mouse_is_middle_pressed(void) {
 }
 
 bool ps2_keyboard_get_key(ps2_key_event_t *event) {
+    uint32_t flags = ps2_irq_save();
     if (kb_buf_head == kb_buf_tail) {
+        ps2_irq_restore(flags);
         return false;
     }
     if (event) {
         *event = keyboard_buffer[kb_buf_tail];
     }
     kb_buf_tail = (kb_buf_tail + 1) % KEYBOARD_BUFFER_SIZE;
+    ps2_irq_restore(flags);
     return true;
 }
 

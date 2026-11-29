@@ -14,7 +14,7 @@ uint8_t *backbuffer = NULL;
 extern uint32_t fb_width;
 extern uint32_t fb_height;
 extern uint32_t fb_pitch;
-extern uint32_t fb_bpp;
+extern uint8_t  fb_bpp;
 extern bool fb_bgr;
 
 void fb_init(void) {
@@ -117,6 +117,35 @@ void fb_swap(void) {
     memcpy(fb_addr, backbuffer, (size_t)fb_pitch * (size_t)fb_height);
 }
 
+void fb_swap_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!backbuffer || !fb_addr || w <= 0 || h <= 0) return;
+
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = x + w;
+    int32_t y1 = y + h;
+    if (x1 > (int32_t)fb_width)  x1 = (int32_t)fb_width;
+    if (y1 > (int32_t)fb_height) y1 = (int32_t)fb_height;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    size_t bytes_pp = fb_bpp / 8;
+    size_t row_bytes = (size_t)(x1 - x0) * bytes_pp;
+    size_t row_off = (size_t)x0 * bytes_pp;
+
+    for (int32_t ry = y0; ry < y1; ry++) {
+        size_t off = (size_t)ry * fb_pitch + row_off;
+        memcpy(fb_addr + off, backbuffer + off, row_bytes);
+    }
+}
+
+uint32_t fb_get_width(void) {
+    return fb_width;
+}
+
+uint32_t fb_get_height(void) {
+    return fb_height;
+}
+
 void fb_clear(uint8_t r, uint8_t g, uint8_t b) {
     if (!backbuffer) return;
 
@@ -198,6 +227,98 @@ void fb_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t r, uin
             uint16_t *row = (uint16_t *)(backbuffer + row_y * fb_pitch) + x;
             for (uint32_t col_x = 0; col_x < w; col_x++) {
                 row[col_x] = color16;
+            }
+        }
+    }
+}
+
+void fb_draw_rect_rgb(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb) {
+    if (!backbuffer || w <= 0 || h <= 0) return;
+
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = x + w;
+    int32_t y1 = y + h;
+    if (x1 > (int32_t)fb_width)  x1 = (int32_t)fb_width;
+    if (y1 > (int32_t)fb_height) y1 = (int32_t)fb_height;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    fb_draw_rect((uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0),
+                 (uint8_t)((rgb >> 16) & 0xFF),
+                 (uint8_t)((rgb >> 8) & 0xFF),
+                 (uint8_t)(rgb & 0xFF));
+}
+
+void fb_draw_rect_outline(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb, int32_t thickness) {
+    if (w <= 0 || h <= 0 || thickness <= 0) return;
+    if (thickness * 2 > w) thickness = w / 2;
+    if (thickness * 2 > h) thickness = h / 2;
+    if (thickness <= 0) return;
+
+    fb_draw_rect_rgb(x, y, w, thickness, rgb);
+    fb_draw_rect_rgb(x, y + h - thickness, w, thickness, rgb);
+    fb_draw_rect_rgb(x, y + thickness, thickness, h - 2 * thickness, rgb);
+    fb_draw_rect_rgb(x + w - thickness, y + thickness, thickness, h - 2 * thickness, rgb);
+}
+
+void fb_blit_argb32(int32_t dst_x, int32_t dst_y, int32_t w, int32_t h,
+                     const uint32_t *src, int32_t src_stride_px, bool use_alpha) {
+    if (!backbuffer || !src || w <= 0 || h <= 0 || src_stride_px <= 0) return;
+
+    int32_t x0 = dst_x < 0 ? 0 : dst_x;
+    int32_t y0 = dst_y < 0 ? 0 : dst_y;
+    int32_t x1 = dst_x + w;
+    int32_t y1 = dst_y + h;
+    if (x1 > (int32_t)fb_width)  x1 = (int32_t)fb_width;
+    if (y1 > (int32_t)fb_height) y1 = (int32_t)fb_height;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    int32_t src_off_x = x0 - dst_x;
+    int32_t src_off_y = y0 - dst_y;
+    int32_t copy_w = x1 - x0;
+    const uint8_t bytes_pp = fb_bpp / 8;
+
+    for (int32_t sy = y0; sy < y1; sy++) {
+        const uint32_t *src_row = src + (src_off_y + (sy - y0)) * src_stride_px + src_off_x;
+        uint8_t *dst_row = backbuffer + (size_t)sy * fb_pitch + (size_t)x0 * bytes_pp;
+
+        if (!use_alpha && fb_bpp == 32 && !fb_bgr) {
+            uint32_t *dst32 = (uint32_t *)dst_row;
+            for (int32_t cx = 0; cx < copy_w; cx++) {
+                dst32[cx] = src_row[cx] & 0x00FFFFFFu;
+            }
+            continue;
+        }
+
+        for (int32_t cx = 0; cx < copy_w; cx++) {
+            uint32_t px = src_row[cx];
+            uint8_t r = (uint8_t)((px >> 16) & 0xFF);
+            uint8_t g = (uint8_t)((px >> 8) & 0xFF);
+            uint8_t b = (uint8_t)(px & 0xFF);
+
+            if (use_alpha) {
+                uint8_t a = (uint8_t)((px >> 24) & 0xFF);
+                if (a == 0) continue;
+                if (a < 255) {
+                    uint8_t bg_r, bg_g, bg_b;
+                    fb_read_pixel_raw(dst_row + (size_t)cx * bytes_pp, &bg_r, &bg_g, &bg_b);
+                    uint32_t inv_a = 255 - a;
+                    r = (uint8_t)((r * a + bg_r * inv_a) / 255);
+                    g = (uint8_t)((g * a + bg_g * inv_a) / 255);
+                    b = (uint8_t)((b * a + bg_b * inv_a) / 255);
+                }
+            }
+
+            uint32_t packed = fb_pack_color(r, g, b);
+            uint8_t *dp = dst_row + (size_t)cx * bytes_pp;
+            if (fb_bpp == 32) {
+                *(uint32_t *)dp = packed;
+            } else if (fb_bpp == 24) {
+                dp[0] = packed & 0xFF;
+                dp[1] = (packed >> 8) & 0xFF;
+                dp[2] = (packed >> 16) & 0xFF;
+            } else if (fb_bpp == 16) {
+                *(uint16_t *)dp = (uint16_t)packed;
             }
         }
     }
@@ -461,5 +582,77 @@ void fb_draw_string(uint32_t x, uint32_t y, const char *str, uint32_t fg_rgb, ui
             }
         }
         cur_x += width;
+    }
+}
+
+void fb_draw_char(uint32_t x, uint32_t y, char c, uint32_t fg_rgb, uint32_t bg_rgb, bool transparent_bg) {
+    char buf[2] = { c, '\0' };
+    fb_draw_string(x, y, buf, fg_rgb, bg_rgb, transparent_bg);
+}
+
+void fb_draw_string_clipped(int32_t x, int32_t y, int32_t clip_x, int32_t clip_y,
+                            int32_t clip_w, int32_t clip_h, const char *str,
+                            uint32_t fg_rgb, uint32_t bg_rgb, bool transparent_bg) {
+    if (!backbuffer || !str || clip_w <= 0 || clip_h <= 0) return;
+
+    const psf1_header_t *h1 = (const psf1_header_t *)ter_psf_start;
+    const psf2_header_t *h2 = (const psf2_header_t *)ter_psf_start;
+
+    bool is_psf1 = (h1->magic == PSF1_MAGIC);
+    bool is_psf2 = (h2->magic == PSF2_MAGIC);
+    if (!is_psf1 && !is_psf2) return;
+
+    const uint8_t *glyphs_base = is_psf1 ? (ter_psf_start + sizeof(psf1_header_t))
+                                         : (ter_psf_start + h2->headersize);
+    uint32_t width         = is_psf1 ? 8 : h2->width;
+    uint32_t height        = is_psf1 ? h1->charsize : h2->height;
+    uint32_t bytesperglyph = is_psf1 ? h1->charsize : h2->bytesperglyph;
+    uint32_t bytes_per_row = (width + 7) / 8;
+
+    uint32_t fg_packed = fb_pack_color((fg_rgb >> 16) & 0xFF, (fg_rgb >> 8) & 0xFF, fg_rgb & 0xFF);
+    uint32_t bg_packed = fb_pack_color((bg_rgb >> 16) & 0xFF, (bg_rgb >> 8) & 0xFF, bg_rgb & 0xFF);
+
+    int32_t c_x0 = clip_x < 0 ? 0 : clip_x;
+    int32_t c_y0 = clip_y < 0 ? 0 : clip_y;
+    int32_t c_x1 = clip_x + clip_w;
+    int32_t c_y1 = clip_y + clip_h;
+    if (c_x1 > (int32_t)fb_width)  c_x1 = (int32_t)fb_width;
+    if (c_y1 > (int32_t)fb_height) c_y1 = (int32_t)fb_height;
+
+    int32_t cur_x = x;
+    int32_t cur_y = y;
+    while (*str) {
+        if (*str == '\n') {
+            cur_x = x;
+            cur_y += (int32_t)height;
+            str++;
+            continue;
+        }
+
+        uint32_t cp = utf8_next_codepoint(&str);
+        if (cur_x >= c_x1) continue;
+
+        uint32_t idx = is_psf1 ? psf1_find_glyph(h1, ter_psf_end, cp)
+                               : psf2_find_glyph(h2, ter_psf_end, cp);
+        const uint8_t *glyph = glyphs_base + (idx * bytesperglyph);
+
+        for (uint32_t gy = 0; gy < height; gy++) {
+            int32_t py = cur_y + (int32_t)gy;
+            if (py < c_y0 || py >= c_y1) continue;
+
+            const uint8_t *row_bits = glyph + (gy * bytes_per_row);
+            for (uint32_t gx = 0; gx < width; gx++) {
+                int32_t px = cur_x + (int32_t)gx;
+                if (px < c_x0 || px >= c_x1) continue;
+
+                uint8_t bit = row_bits[gx / 8] & (0x80 >> (gx % 8));
+                if (bit) {
+                    fb_put_pixel_raw((uint32_t)px, (uint32_t)py, fg_packed);
+                } else if (!transparent_bg) {
+                    fb_put_pixel_raw((uint32_t)px, (uint32_t)py, bg_packed);
+                }
+            }
+        }
+        cur_x += (int32_t)width;
     }
 }

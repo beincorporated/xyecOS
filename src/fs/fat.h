@@ -50,3 +50,7 @@ int fat_read_dir(fat_fs_t *fs, const char *path,
                  fat_dir_entry_t *out_entries, uint32_t max_entries, uint32_t *out_count);
 
 int fat_get_file_size(fat_fs_t *fs, const char *path);
+int fat_mkdir(fat_fs_t *fs, const char *path);
+int fat_delete_dir(fat_fs_t *fs, const char *path);
+int fat_stat(fat_fs_t *fs, const char *path, fat_dir_entry_t *out_entry);
+int fat_count_free_clusters(fat_fs_t *fs, uint32_t *out_free);

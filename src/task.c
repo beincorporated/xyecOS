@@ -9,6 +9,7 @@
 
 extern void switch_context(uint32_t *old_esp, uint32_t new_esp, uint32_t new_cr3);
 extern void enter_user_mode(void);
+extern void wm_on_task_exit(uint32_t pid);
 
 task_t *current_task = NULL;
 static task_t *task_list_head = NULL;
@@ -97,6 +98,8 @@ void task_init(void) {
     current_task->state = TASK_RUNNING;
     current_task->page_dir = kernel_dir;
     current_task->stack_base = NULL;
+    current_task->wakeup_tick = 0;
+    current_task->next_shm_virt = 0;
     current_task->next = current_task;
 
     task_list_head = current_task;
@@ -111,6 +114,8 @@ static void task_stub(void (*entry)(void)) {
 
 static void task_destroy(task_t *t) {
     if (!t || t->id == 0) return;
+
+    wm_on_task_exit(t->id);
 
     if (t->page_dir && t->page_dir != kernel_dir) {
         vmm_destroy_address_space(t->page_dir);
@@ -156,6 +161,8 @@ task_t *task_create(void (*entry_point)(void)) {
 
     t->state = TASK_READY;
     t->page_dir = kernel_dir;
+    t->wakeup_tick = 0;
+    t->next_shm_virt = 0;
 
     uintptr_t top = ((uintptr_t)t->stack_base + TASK_STACK_SIZE) & ~0xF;
     uint32_t *sp = (uint32_t *)top;
@@ -275,6 +282,31 @@ void task_sleep(uint32_t ms) {
     schedule();
 }
 
+void task_wait_event_sleep(void) {
+    if (!current_task) return;
+
+    uint32_t flags = irq_save();
+    current_task->state = TASK_WAITING;
+    irq_restore(flags);
+
+    schedule();
+}
+
+void task_wake_by_pid(uint32_t pid) {
+    if (!task_list_head || pid == 0) return;
+
+    uint32_t flags = irq_save();
+    task_t *curr = task_list_head;
+    do {
+        if (curr->id == pid && curr->state == TASK_WAITING) {
+            curr->state = TASK_READY;
+            break;
+        }
+        curr = curr->next;
+    } while (curr != task_list_head);
+    irq_restore(flags);
+}
+
 task_t *task_create_user(void (*entry_point)(void), void *user_stack_top, page_directory_t *pdir) {
     task_t *t = (task_t *)kmalloc(sizeof(task_t));
     if (!t) return NULL;
@@ -287,6 +319,8 @@ task_t *task_create_user(void (*entry_point)(void), void *user_stack_top, page_d
 
     t->state = TASK_READY;
     t->page_dir = pdir ? pdir : kernel_dir;
+    t->wakeup_tick = 0;
+    t->next_shm_virt = USER_SHM_BASE;
 
     uintptr_t top = ((uintptr_t)t->stack_base + TASK_STACK_SIZE) & ~0xF;
     uint32_t *sp = (uint32_t *)top;
@@ -365,15 +399,18 @@ int task_spawn(const void *binary_data, size_t size) {
         }
     }
 
-    void *stack_phys = pmm_alloc();
-    if (!stack_phys) {
-        vmm_destroy_address_space(new_dir);
-        return -4;
-    }
-    memset(stack_phys, 0, 4096);
+    size_t stack_pages = USER_STACK_SIZE / 4096;
+    for (size_t i = 0; i < stack_pages; i++) {
+        void *stack_phys = pmm_alloc();
+        if (!stack_phys) {
+            vmm_destroy_address_space(new_dir);
+            return -4;
+        }
+        memset(stack_phys, 0, 4096);
 
-    vmm_map_page(new_dir, USER_STACK_TOP - 4096, (uintptr_t)stack_phys,
-                 PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+        vmm_map_page(new_dir, USER_STACK_TOP - (i + 1) * 4096, (uintptr_t)stack_phys,
+                     PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+    }
 
     task_t *t = task_create_user((void (*)(void))USER_CODE_BASE, (void *)USER_STACK_TOP, new_dir);
     if (!t) {

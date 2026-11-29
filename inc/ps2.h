@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     uint8_t scancode;
     bool released;
+    bool extended;
 } ps2_key_event_t;
 
 /* Initialization */

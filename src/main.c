@@ -21,6 +21,7 @@
 #include "ide.h"
 #include "part.h"
 #include "ps2.h"
+#include "wm.h"
 #include <stdbool.h>
 #define KERNEL_HEAP_START 0xD0000000
 #define KERNEL_HEAP_INIT_PAGES 16
@@ -260,7 +261,28 @@ void kmain(uint32_t magic, uint32_t addr) {
 			printf("%s не найден!\n", bootfrom);
 		}
 	}
-	fb_clear(0,0,0);
-	fb_swap();
-	while (1);
+	wm_init();
+	task_create(wm_task);
+
+	if (root_fs) {
+		const char *apps[] = { "/apps/welcome.xxx" };
+		for (size_t i = 0; i < sizeof(apps) / sizeof(apps[0]); i++) {
+			int sz = fat_get_file_size(root_fs, apps[i]);
+			if (sz > 0) {
+				void *app_buf = kmalloc((size_t)sz);
+				if (app_buf) {
+					uint32_t out_sz = 0;
+					if (fat_read_file(root_fs, apps[i], app_buf, (uint32_t)sz, &out_sz) == 0 && out_sz > 0) {
+						int pid = task_spawn(app_buf, out_sz);
+						printf("init: запущен %s (pid=%d)\n", apps[i], pid);
+					}
+					kfree(app_buf);
+				}
+			}
+		}
+	}
+
+	for (;;) {
+		__asm__ volatile ("hlt");
+	}
 }

@@ -30,6 +30,8 @@ SRCS="
 	src/part.c
 	src/syscall.c
 	src/ps2.c
+	src/kbd.c
+	src/wm.c
 	src/layers/drivelayer.c
 	src/fs/fat.c
 "
@@ -55,13 +57,35 @@ for src in $ASMSRCS; do
 done
 log "ld"
 $CC $LDFLAGS $OBJS -o xyecOS.elf
-log "user as user/test.asm -> build/test.xxx"
-nasm -f bin user/test.asm -o build/test.xxx
+
+USER_CFLAGS="-m32 -ffreestanding -O2 -Wall -Wextra -fno-pie -fno-stack-protector -mno-sse -mno-sse2 -mno-mmx -mstack-alignment=4 -Iuser"
+USER_LDFLAGS="-m32 -nostdlib -no-pie -Wl,-T,user/linker.ld"
+OBJCOPY="$(command -v objcopy || command -v llvm-objcopy)"
+
+nasm -f elf32 user/crt0.asm -o build/user_crt0.o
+$CC $USER_CFLAGS -c user/sys.c -o build/user_sys.o
+$CC $USER_CFLAGS -c user/libgui.c -o build/user_libgui.o
+
+for app in welcome note filemanager partedit calc terminal sysinfo; do
+	log "user cc user/$app.c -> build/$app.xxx"
+	$CC $USER_CFLAGS -c "user/$app.c" -o "build/user_$app.o"
+	$CC $USER_LDFLAGS build/user_crt0.o build/user_sys.o build/user_libgui.o "build/user_$app.o" -o "build/$app.elf"
+	"$OBJCOPY" -O binary "build/$app.elf" "build/$app.xxx"
+done
+
 log "make iso..."
 mv xyecOS.elf iso/boot/
+rm -f ramdisk ramdisk.gz
 dd if=/dev/zero of=ramdisk bs=1M count=16
 mkfs.fat -F 16 -n "ramdisk" ramdisk
-mcopy -i ramdisk build/test.xxx ::/
+mmd -i ramdisk ::/apps
+mcopy -i ramdisk build/note.xxx ::/apps
+mcopy -i ramdisk build/welcome.xxx ::/apps
+mcopy -i ramdisk build/filemanager.xxx ::/apps
+mcopy -i ramdisk build/partedit.xxx ::/apps
+mcopy -i ramdisk build/calc.xxx ::/apps
+mcopy -i ramdisk build/terminal.xxx ::/apps
+mcopy -i ramdisk build/sysinfo.xxx ::/apps
 gzip ramdisk
 mv ramdisk.gz iso/boot/
 GRUB_RESCUE="$(command -v grub2-mkrescue || command -v grub-mkrescue)"

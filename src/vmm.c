@@ -223,7 +223,7 @@ void vmm_destroy_address_space(page_directory_t *dir) {
             uint32_t *pt = (uint32_t *)(pde & ~0xFFF);
             for (size_t j = 0; j < 1024; j++) {
                 uint32_t pte = pt[j];
-                if ((pte & PAGE_PRESENT) && (pte & PAGE_USER)) {
+                if ((pte & PAGE_PRESENT) && (pte & PAGE_USER) && !(pte & PAGE_SHARED)) {
                     uintptr_t virt = (i << 22) | (j << 12);
                     uintptr_t phys = pte & ~0xFFF;
                     if (phys != virt) {
@@ -305,4 +305,56 @@ int sys_map_page(uintptr_t virt, uintptr_t phys, uint32_t flags) {
     vmm_map_page(target_dir, virt, alloc_phys, page_flags);
 
     return 0;
+}
+
+bool vmm_is_user_range_mapped(page_directory_t *dir, uintptr_t addr, size_t size, bool write) {
+    if (!dir || size == 0) return false;
+    if (addr < USER_CODE_BASE || addr >= KERNEL_SPACE_BASE) return false;
+    if (addr + size < addr || addr + size > KERNEL_SPACE_BASE) return false;
+
+    uintptr_t start = addr & ~0xFFF;
+    uintptr_t end = (addr + size - 1) & ~0xFFF;
+
+    for (uintptr_t page = start; page <= end; page += 4096) {
+        size_t pd_idx = page >> 22;
+        size_t pt_idx = (page >> 12) & 0x3FF;
+
+        uint32_t pde = dir->entries[pd_idx];
+        if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER) || (pde & PAGE_SIZE_4M_FLAG)) {
+            return false;
+        }
+
+        uint32_t *pt = (uint32_t *)(pde & ~0xFFF);
+        uint32_t pte = pt[pt_idx];
+        if (!(pte & PAGE_PRESENT) || !(pte & PAGE_USER)) {
+            return false;
+        }
+        if (write && !(pte & PAGE_WRITABLE)) {
+            return false;
+        }
+
+        if (page == 0xFFFFF000u) break;
+    }
+
+    return true;
+}
+
+bool vmm_copy_user_string(page_directory_t *dir, const char *user_str, char *dst, size_t max_len) {
+    if (!dir || !user_str || !dst || max_len == 0) return false;
+
+    uintptr_t addr = (uintptr_t)user_str;
+    for (size_t i = 0; i < max_len - 1; i++) {
+        uintptr_t cur = addr + i;
+        if (!vmm_is_user_range_mapped(dir, cur, 1, false)) {
+            dst[0] = '\0';
+            return false;
+        }
+        char c = ((const char *)cur)[0];
+        dst[i] = c;
+        if (c == '\0') {
+            return true;
+        }
+    }
+    dst[max_len - 1] = '\0';
+    return true;
 }

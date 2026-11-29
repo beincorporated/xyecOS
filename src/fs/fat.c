@@ -208,6 +208,15 @@ static uint32_t fat_alloc_cluster(fat_fs_t *fs) {
 
 static void to_fat_name(const char *src, char out[11]) {
     memset(out, ' ', 11);
+    if (strcmp(src, ".") == 0) {
+        out[0] = '.';
+        return;
+    }
+    if (strcmp(src, "..") == 0) {
+        out[0] = '.';
+        out[1] = '.';
+        return;
+    }
     int i = 0, j = 0;
     while (src[i] && src[i] != '.' && j < 8) {
         char c = src[i++];
@@ -226,9 +235,62 @@ static void to_fat_name(const char *src, char out[11]) {
     }
 }
 
-static int dir_find_entry(fat_fs_t *fs, uint32_t dir_clus, const char fat_name[11],
-                          fat_dirent_t *out_de, uint32_t *out_lba, uint32_t *out_off) {
+static bool str_eq_nocase(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'a' && ca <= 'z') ca -= 32;
+        if (cb >= 'a' && cb <= 'z') cb -= 32;
+        if (ca != cb) return false;
+    }
+    return *a == *b;
+}
+
+typedef struct {
+    char name[128];
+    bool valid;
+} lfn_state_t;
+
+static void lfn_consume(lfn_state_t *st, const uint8_t *raw) {
+    uint8_t ord = raw[0];
+    if (ord == 0xE5 || ord == 0x00) {
+        st->valid = false;
+        return;
+    }
+    if (ord & 0x40) {
+        memset(st->name, 0, sizeof(st->name));
+        st->valid = true;
+    }
+    if (!st->valid) return;
+
+    int seq = (int)(ord & 0x1F) - 1;
+    if (seq < 0 || seq * 13 >= (int)sizeof(st->name) - 1) {
+        st->valid = false;
+        return;
+    }
+
+    static const uint8_t offsets[13] = {
+        1, 3, 5, 7, 9,
+        14, 16, 18, 20, 22, 24,
+        28, 30
+    };
+    int base = seq * 13;
+    for (int i = 0; i < 13 && base + i < (int)sizeof(st->name) - 1; i++) {
+        uint16_t ch = (uint16_t)raw[offsets[i]] | ((uint16_t)raw[offsets[i] + 1] << 8);
+        if (ch == 0x0000 || ch == 0xFFFF) {
+            st->name[base + i] = '\0';
+            break;
+        }
+        st->name[base + i] = (ch < 0x80) ? (char)ch : '?';
+    }
+}
+
+static int dir_find_entry_named(fat_fs_t *fs, uint32_t dir_clus, const char *orig_name,
+                                const char fat_name[11], fat_dirent_t *out_de,
+                                uint32_t *out_lba, uint32_t *out_off) {
     uint32_t entries_per_sec = fs->bytes_per_sector / sizeof(fat_dirent_t);
+    lfn_state_t lfn;
+    memset(&lfn, 0, sizeof(lfn));
 
     if (dir_clus == 0 && fs->type != FAT_TYPE_32) {
         for (uint32_t s = 0; s < fs->root_dir_sectors; s++) {
@@ -238,8 +300,18 @@ static int dir_find_entry(fat_fs_t *fs, uint32_t dir_clus, const char fat_name[1
             for (uint32_t e = 0; e < entries_per_sec; e++) {
                 uint8_t first = (uint8_t)entries[e].name[0];
                 if (first == 0x00) return -1;
-                if (first == 0xE5 || (entries[e].attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
-                if (memcmp(entries[e].name, fat_name, 11) == 0) {
+                if (first == 0xE5) {
+                    lfn.valid = false;
+                    continue;
+                }
+                if ((entries[e].attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) {
+                    lfn_consume(&lfn, (const uint8_t *)&entries[e]);
+                    continue;
+                }
+                bool match = (memcmp(entries[e].name, fat_name, 11) == 0) ||
+                             (lfn.valid && orig_name && str_eq_nocase(lfn.name, orig_name));
+                lfn.valid = false;
+                if (match) {
                     if (out_de)  *out_de  = entries[e];
                     if (out_lba) *out_lba = lba;
                     if (out_off) *out_off = e * sizeof(fat_dirent_t);
@@ -260,8 +332,18 @@ static int dir_find_entry(fat_fs_t *fs, uint32_t dir_clus, const char fat_name[1
             for (uint32_t e = 0; e < entries_per_sec; e++) {
                 uint8_t first = (uint8_t)entries[e].name[0];
                 if (first == 0x00) return -1;
-                if (first == 0xE5 || (entries[e].attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
-                if (memcmp(entries[e].name, fat_name, 11) == 0) {
+                if (first == 0xE5) {
+                    lfn.valid = false;
+                    continue;
+                }
+                if ((entries[e].attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) {
+                    lfn_consume(&lfn, (const uint8_t *)&entries[e]);
+                    continue;
+                }
+                bool match = (memcmp(entries[e].name, fat_name, 11) == 0) ||
+                             (lfn.valid && orig_name && str_eq_nocase(lfn.name, orig_name));
+                lfn.valid = false;
+                if (match) {
                     if (out_de)  *out_de  = entries[e];
                     if (out_lba) *out_lba = lba;
                     if (out_off) *out_off = e * sizeof(fat_dirent_t);
@@ -324,7 +406,8 @@ static int dir_alloc_slot(fat_fs_t *fs, uint32_t dir_clus, uint32_t *out_lba, ui
     return 0;
 }
 
-static int resolve_path(fat_fs_t *fs, const char *path, uint32_t *out_parent_clus, char out_leaf_fat[11]) {
+static int resolve_path_ex(fat_fs_t *fs, const char *path, uint32_t *out_parent_clus,
+                           char out_leaf_fat[11], char *out_leaf_orig, size_t orig_cap) {
     if (!path) return -1;
     while (*path == '/') path++;
 
@@ -332,6 +415,7 @@ static int resolve_path(fat_fs_t *fs, const char *path, uint32_t *out_parent_clu
     if (*path == '\0') {
         *out_parent_clus = curr_dir;
         if (out_leaf_fat) out_leaf_fat[0] = '\0';
+        if (out_leaf_orig && orig_cap > 0) out_leaf_orig[0] = '\0';
         return 0;
     }
 
@@ -350,11 +434,15 @@ static int resolve_path(fat_fs_t *fs, const char *path, uint32_t *out_parent_clu
         if (*path == '\0') {
             *out_parent_clus = curr_dir;
             if (out_leaf_fat) memcpy(out_leaf_fat, fat_name, 11);
+            if (out_leaf_orig && orig_cap > 0) {
+                strncpy(out_leaf_orig, segment, orig_cap - 1);
+                out_leaf_orig[orig_cap - 1] = '\0';
+            }
             return 0;
         }
 
         fat_dirent_t de;
-        if (dir_find_entry(fs, curr_dir, fat_name, &de, NULL, NULL) != 0) return -1;
+        if (dir_find_entry_named(fs, curr_dir, segment, fat_name, &de, NULL, NULL) != 0) return -1;
         if (!(de.attr & FAT_ATTR_DIRECTORY)) return -1;
         curr_dir = dirent_get_cluster(fs, &de);
     }
@@ -456,10 +544,11 @@ int fat_read_file(fat_fs_t *fs, const char *path, void *buf, uint32_t max_size, 
 
     uint32_t parent_clus;
     char fat_name[11];
-    if (resolve_path(fs, path, &parent_clus, fat_name) != 0 || fat_name[0] == '\0') return -1;
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
 
     fat_dirent_t de;
-    if (dir_find_entry(fs, parent_clus, fat_name, &de, NULL, NULL) != 0) return -2;
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, NULL, NULL) != 0) return -2;
     if (de.attr & FAT_ATTR_DIRECTORY) return -3;
 
     uint32_t to_read = (de.file_size < max_size) ? de.file_size : max_size;
@@ -489,11 +578,12 @@ int fat_write_file(fat_fs_t *fs, const char *path, const void *data, uint32_t si
 
     uint32_t parent_clus;
     char fat_name[11];
-    if (resolve_path(fs, path, &parent_clus, fat_name) != 0 || fat_name[0] == '\0') return -1;
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
 
     fat_dirent_t de;
     uint32_t de_lba = 0, de_off = 0;
-    bool exists = (dir_find_entry(fs, parent_clus, fat_name, &de, &de_lba, &de_off) == 0);
+    bool exists = (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, &de_lba, &de_off) == 0);
 
     if (exists) {
         if (de.attr & FAT_ATTR_DIRECTORY) return -3;
@@ -547,11 +637,12 @@ int fat_delete_file(fat_fs_t *fs, const char *path) {
 
     uint32_t parent_clus;
     char fat_name[11];
-    if (resolve_path(fs, path, &parent_clus, fat_name) != 0 || fat_name[0] == '\0') return -1;
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
 
     fat_dirent_t de;
     uint32_t de_lba = 0, de_off = 0;
-    if (dir_find_entry(fs, parent_clus, fat_name, &de, &de_lba, &de_off) != 0) return -2;
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, &de_lba, &de_off) != 0) return -2;
     if (de.attr & FAT_ATTR_DIRECTORY) return -3;
 
     uint32_t start_clus = dirent_get_cluster(fs, &de);
@@ -601,10 +692,11 @@ int fat_read_dir(fat_fs_t *fs, const char *path,
     if (path && path[0] != '\0' && !(path[0] == '/' && path[1] == '\0')) {
         uint32_t parent_clus;
         char fat_name[11];
-        if (resolve_path(fs, path, &parent_clus, fat_name) != 0) return -1;
+        char orig_name[64];
+        if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0) return -1;
 
         fat_dirent_t de;
-        if (dir_find_entry(fs, parent_clus, fat_name, &de, NULL, NULL) != 0) return -2;
+        if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, NULL, NULL) != 0) return -2;
         if (!(de.attr & FAT_ATTR_DIRECTORY)) return -3;
         target_clus = dirent_get_cluster(fs, &de);
     }
@@ -658,12 +750,190 @@ int fat_get_file_size(fat_fs_t *fs, const char *path) {
 
     uint32_t parent_clus;
     char fat_name[11];
-    if (resolve_path(fs, path, &parent_clus, fat_name) != 0 || fat_name[0] == '\0') return -1;
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
 
     fat_dirent_t de;
-    if (dir_find_entry(fs, parent_clus, fat_name, &de, NULL, NULL) != 0) return -2;
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, NULL, NULL) != 0) return -2;
     if (de.attr & FAT_ATTR_DIRECTORY) return -3;
     if (de.file_size > 0x7FFFFFFF) return -4;
 
     return (int)de.file_size;
+}
+
+int fat_mkdir(fat_fs_t *fs, const char *path) {
+    if (!fs || !path || fs->dev->read_only) return -1;
+
+    uint32_t parent_clus;
+    char fat_name[11];
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
+
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, NULL, NULL, NULL) == 0) return -2;
+
+    uint32_t de_lba = 0, de_off = 0;
+    if (dir_alloc_slot(fs, parent_clus, &de_lba, &de_off) != 0) return -3;
+
+    uint32_t new_clus = fat_alloc_cluster(fs);
+    if (!new_clus) return -4;
+
+    /* Initialize '.' and '..' entries in the first sector of the new cluster */
+    memset(fs->sec_buf, 0, fs->bytes_per_sector);
+    fat_dirent_t *dot = (fat_dirent_t *)fs->sec_buf;
+
+    memset(dot[0].name, ' ', 11);
+    dot[0].name[0] = '.';
+    dot[0].attr = FAT_ATTR_DIRECTORY;
+    dirent_set_cluster(fs, &dot[0], new_clus);
+
+    uint32_t dotdot_clus = parent_clus;
+    if (fs->type == FAT_TYPE_32 && parent_clus == fs->root_cluster) {
+        dotdot_clus = 0;
+    }
+    memset(dot[1].name, ' ', 11);
+    dot[1].name[0] = '.';
+    dot[1].name[1] = '.';
+    dot[1].attr = FAT_ATTR_DIRECTORY;
+    dirent_set_cluster(fs, &dot[1], dotdot_clus);
+
+    if (blkdev_write(fs->dev, cluster_to_lba(fs, new_clus), 1, fs->sec_buf) != 0) {
+        fat_free_chain(fs, new_clus);
+        return -5;
+    }
+
+    fat_dirent_t de;
+    memset(&de, 0, sizeof(fat_dirent_t));
+    memcpy(de.name, fat_name, 11);
+    de.attr = FAT_ATTR_DIRECTORY;
+    dirent_set_cluster(fs, &de, new_clus);
+    de.file_size = 0;
+
+    if (blkdev_read(fs->dev, de_lba, 1, fs->sec_buf) != 0) return -5;
+    memcpy(fs->sec_buf + de_off, &de, sizeof(fat_dirent_t));
+    if (blkdev_write(fs->dev, de_lba, 1, fs->sec_buf) != 0) return -5;
+
+    return 0;
+}
+
+static bool dir_is_empty(fat_fs_t *fs, uint32_t dir_clus) {
+    uint32_t entries_per_sec = fs->bytes_per_sector / sizeof(fat_dirent_t);
+    uint32_t curr = dir_clus;
+
+    while (curr >= 2 && !is_eoc(fs, curr)) {
+        uint32_t base_lba = cluster_to_lba(fs, curr);
+        for (uint32_t s = 0; s < fs->sectors_per_cluster; s++) {
+            if (blkdev_read(fs->dev, base_lba + s, 1, fs->sec_buf) != 0) return false;
+            fat_dirent_t *entries = (fat_dirent_t *)fs->sec_buf;
+            for (uint32_t e = 0; e < entries_per_sec; e++) {
+                uint8_t first = (uint8_t)entries[e].name[0];
+                if (first == 0x00) return true;
+                if (first == 0xE5 || (entries[e].attr & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
+                if (entries[e].attr & FAT_ATTR_VOLUME_ID) continue;
+                if (memcmp(entries[e].name, ".          ", 11) == 0 ||
+                    memcmp(entries[e].name, "..         ", 11) == 0) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        curr = fat_get_next_cluster(fs, curr);
+    }
+    return true;
+}
+
+int fat_delete_dir(fat_fs_t *fs, const char *path) {
+    if (!fs || !path || fs->dev->read_only) return -1;
+
+    uint32_t parent_clus;
+    char fat_name[11];
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0 || fat_name[0] == '\0') return -1;
+    if (memcmp(fat_name, ".          ", 11) == 0 || memcmp(fat_name, "..         ", 11) == 0) return -1;
+
+    fat_dirent_t de;
+    uint32_t de_lba = 0, de_off = 0;
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, &de_lba, &de_off) != 0) return -2;
+    if (!(de.attr & FAT_ATTR_DIRECTORY)) return -3;
+
+    uint32_t start_clus = dirent_get_cluster(fs, &de);
+    if (start_clus >= 2 && !dir_is_empty(fs, start_clus)) return -4;
+
+    if (start_clus >= 2) fat_free_chain(fs, start_clus);
+
+    if (blkdev_read(fs->dev, de_lba, 1, fs->sec_buf) != 0) return -5;
+    fs->sec_buf[de_off] = 0xE5;
+    if (blkdev_write(fs->dev, de_lba, 1, fs->sec_buf) != 0) return -5;
+
+    return 0;
+}
+
+int fat_stat(fat_fs_t *fs, const char *path, fat_dir_entry_t *out_entry) {
+    if (!fs || !path || !out_entry) return -1;
+
+    uint32_t parent_clus;
+    char fat_name[11];
+    char orig_name[64];
+    if (resolve_path_ex(fs, path, &parent_clus, fat_name, orig_name, sizeof(orig_name)) != 0) return -1;
+
+    if (fat_name[0] == '\0') {
+        memset(out_entry, 0, sizeof(*out_entry));
+        out_entry->name[0] = '/';
+        out_entry->name[1] = '\0';
+        out_entry->first_cluster = (fs->type == FAT_TYPE_32) ? fs->root_cluster : 0;
+        out_entry->attr = FAT_ATTR_DIRECTORY;
+        out_entry->is_dir = true;
+        return 0;
+    }
+
+    fat_dirent_t de;
+    if (dir_find_entry_named(fs, parent_clus, orig_name, fat_name, &de, NULL, NULL) != 0) return -2;
+
+    fill_dir_entry(fs, &de, out_entry);
+    return 0;
+}
+
+int fat_count_free_clusters(fat_fs_t *fs, uint32_t *out_free) {
+    if (!fs || !out_free) return -1;
+
+    uint32_t free_cnt = 0;
+    uint32_t cached_sec = 0xFFFFFFFFu;
+
+    for (uint32_t c = 2; c < fs->total_clusters + 2; c++) {
+        uint32_t fat_offset;
+        if (fs->type == FAT_TYPE_12)      fat_offset = c + (c / 2);
+        else if (fs->type == FAT_TYPE_16) fat_offset = c * 2;
+        else                              fat_offset = c * 4;
+
+        uint32_t fat_sec = fs->fat_start_lba + (fat_offset / fs->bytes_per_sector);
+        uint32_t ent_off = fat_offset % fs->bytes_per_sector;
+
+        if (fat_sec != cached_sec) {
+            if (blkdev_read(fs->dev, fat_sec, 1, fs->sec_buf) != 0) return -2;
+            cached_sec = fat_sec;
+        }
+
+        uint32_t val;
+        if (fs->type == FAT_TYPE_12) {
+            uint16_t raw;
+            if (ent_off == fs->bytes_per_sector - 1) {
+                uint8_t low = fs->sec_buf[ent_off];
+                if (blkdev_read(fs->dev, fat_sec + 1, 1, fs->sec_buf) != 0) return -2;
+                cached_sec = fat_sec + 1;
+                uint8_t high = fs->sec_buf[0];
+                raw = (uint16_t)low | ((uint16_t)high << 8);
+            } else {
+                raw = *(uint16_t *)(fs->sec_buf + ent_off);
+            }
+            val = (c & 1) ? (raw >> 4) : (raw & 0x0FFF);
+        } else if (fs->type == FAT_TYPE_16) {
+            val = *(uint16_t *)(fs->sec_buf + ent_off);
+        } else {
+            val = (*(uint32_t *)(fs->sec_buf + ent_off)) & 0x0FFFFFFF;
+        }
+
+        if (val == 0) free_cnt++;
+    }
+
+    *out_free = free_cnt;
+    return 0;
 }

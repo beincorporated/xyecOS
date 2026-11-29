@@ -368,3 +368,42 @@ void part_init(void) {
         probe_disk(disks[i]);
     }
 }
+
+bool part_is_partition(const block_device_t *dev) {
+    return dev && dev->ops == &part_ops;
+}
+
+int part_rescan(const char *disk_name, const block_device_t *busy_dev) {
+    if (!disk_name) return -1;
+
+    block_device_t *disk = drivelayer_find(disk_name);
+    if (!disk || disk->ops == &part_ops) return -1;
+
+    block_device_t *to_remove[64];
+    int remove_count = 0;
+
+    for (block_device_t *d = drivelayer_get_all(); d != NULL; d = d->next) {
+        if (d->ops == &part_ops && d->priv) {
+            part_device_priv_t *priv = (part_device_priv_t *)d->priv;
+            if (priv->parent == disk) {
+                if (busy_dev && d == busy_dev) {
+                    return -2;
+                }
+                if (remove_count < 64) {
+                    to_remove[remove_count++] = d;
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < remove_count; i++) {
+        block_device_t *vdev = to_remove[i];
+        void *priv = vdev->priv;
+        drivelayer_unregister(vdev);
+        if (priv) kfree(priv);
+        kfree(vdev);
+    }
+
+    probe_disk(disk);
+    return 0;
+}
